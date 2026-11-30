@@ -2301,6 +2301,8 @@ int IwxDevice::phy_cmd(unsigned phy_id, uint8_t channel, unsigned width_mhz, uin
       rlc.phy_id = htole32(phy_id);
       rlc.rlc.rx_chain_info = htole32(rxchain);
       err = send_cmd(IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD), &rlc, sizeof(rlc), false, nullptr);
+      if (err && phy_id != 0 && use_mld())
+        _log("station: MLD RLC config refused (" + std::to_string(err) + ")");
     }
     return err;
   }
@@ -2467,8 +2469,12 @@ int IwxDevice::enable_queue(TxRing &ring, uint8_t sta_id, uint8_t tid) {
   if (err) return err;
   const auto *pkt = reinterpret_cast<const iwx_rx_packet *>(resp.data());
   if ((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) ||
-      iwx_rx_packet_payload_len(pkt) != sizeof(iwx_tx_queue_cfg_rsp))
+      iwx_rx_packet_payload_len(pkt) != sizeof(iwx_tx_queue_cfg_rsp)) {
+    if (use_mld() && sta_id == IWX_STATION_ID)
+      _log("station: MLD queue invalid response: group " + hex(pkt->hdr.group_id) +
+           ", payload " + std::to_string(iwx_rx_packet_payload_len(pkt)) + " bytes");
     return EIO;
+  }
   const auto *r = reinterpret_cast<const iwx_tx_queue_cfg_rsp *>(pkt->data);
   ring.qid = le16toh(r->queue_number);
   /* The pointer as the firmware keeps it; the slot is it modulo the ring. */
@@ -3226,6 +3232,11 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   if (!(qid & 0x80) && qid == IWX_DQA_CMD_QUEUE && idx < int(_cmd_slots.size())) {
     CmdSlot &slot = _cmd_slots[idx];
     if (slot.pending) {
+      if ((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && use_mld()) {
+        const uint32_t reply_id = IWX_WIDE_ID(pkt->hdr.group_id & ~IWX_CMD_FAILED_MSK, pkt->hdr.cmd);
+        _log("firmware command " + hex(reply_id) + cmd_name(reply_id) +
+             " failed, response group " + hex(pkt->hdr.group_id));
+      }
       if (slot.want_resp && !(pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && len <= IWX_CMD_RESP_MAX)
         slot.resp.assign(raw, raw + len);
       slot.pending = false;
