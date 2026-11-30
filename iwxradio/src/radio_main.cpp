@@ -934,6 +934,7 @@ int main(int argc, char **argv) {
       message.insert(message.end(), f.data, f.data + f.len);
       if (message.size() <= RADIO_LINK_MAX_PAYLOAD) pipe.queue_send(RADIO_LINK_RX, message);
     });
+    if constexpr (std::is_same_v<Dev, IwxDevice>) dev.set_station_beside(sta != nullptr);
     if (!dev.start_monitor(opt.channel, opt.width, dev.hw_address().data())) {
       log_line("could not start listening");
       failed = true;
@@ -951,6 +952,11 @@ int main(int argc, char **argv) {
         log_line("station: " + err);
         log_line("event: wifi failed");
         sta.reset();
+        /* BE201: with the station gone the deferred listener must come up,
+         * so AirDrop is not left deaf. */
+        if constexpr (std::is_same_v<Dev, IwxDevice>) {
+          if (dev.late_listener()) dev.listener_ensure();
+        }
       } else {
         tap_thread = std::thread([&] {
           std::vector<uint8_t> eth;
@@ -1231,9 +1237,29 @@ int main(int argc, char **argv) {
     uint64_t loop_rounds = 0, loop_us_max = 0, loop_us_sum = 0, loop_mark = now_us();
     std::deque<std::pair<uint64_t, uint64_t>> stall_hist; /* station packets in, out at each report */
     WifiStation::State published_wifi = WifiStation::State::Idle;
+    /* BE201's listener starts down (PHY 0 only) and goes up after association;
+     * other cards and backends have it from the start. */
+    bool listener_ready = true;
+    if constexpr (std::is_same_v<Dev, IwxDevice>) listener_ready = !dev.late_listener();
     Request req;
     while (!stopping() && dev.healthy()) {
       bool busy = dev.poll() > 0;
+      if constexpr (std::is_same_v<Dev, IwxDevice>) {
+        const bool ready_now = dev.awdl_listener_ready();
+        if (ready_now != listener_ready) {
+          listener_ready = ready_now;
+          if (!ready_now) {
+            /* Frames queued for a listener that is gone would be sent with
+             * stale sequence numbers after the next add. */
+            const size_t dropped = uq.size() + mcastq.size();
+            uq.clear();
+            mcastq.clear();
+            log_line("station: AWDL listener down: " + std::to_string(dropped) + " frames dropped");
+          } else {
+            log_line("station: AWDL listener up: queue " + std::to_string(dev.awdl_tx_queue()));
+          }
+        }
+      }
       if (bz_card && !mcastq.empty()) {
         /* In the peer's listening window, or after holding it long enough. */
         const uint64_t t = now_us();
@@ -1747,6 +1773,8 @@ int main(int argc, char **argv) {
       }
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
         if (dev.keep_on_channel()) busy = true;
+        /* A listener add deferred while a firmware scan ran. */
+        if (dev.listener_pending() && !dev.scan_running()) dev.listener_ensure();
       }
       if (pump()) busy = true;
       if (inflight > 0 || !uq.empty() || !agg.wait.empty() || agg_queued() > 0) busy = true;

@@ -62,6 +62,22 @@ public:
   bool set_channel(uint8_t channel, unsigned width_mhz);
   bool set_address(const uint8_t address[6]);
   bool uses_mld_listener() const { return use_mld(); }
+  /* BE201: the listener's MAC 0/link 0/station 2/queue must not exist when the
+   * client link activates, so only PHY 0 is created at start-up and
+   * listener_ensure() adds the rest after association. False everywhere else. */
+  bool late_listener() const { return _card.late_listener; }
+  /* True when AWDL can transmit and receive now: the late listener is up, or
+   * the card always keeps its listener. */
+  bool awdl_listener_ready() const { return !late_listener() || (_mac_added && _queue_enabled); }
+  unsigned awdl_tx_queue() const { return _dataq.qid; }
+  /* radio_main tells the device whether a station will run beside the
+   * listener before start_monitor. */
+  void set_station_beside(bool beside) { _station_beside = beside; }
+  bool listener_pending() const { return _listener_pending; }
+  /* Adds the late listener after the station associated (or after a failed
+   * station start); a no-op for every other card and while a firmware scan
+   * runs (the add is then deferred to the main loop). */
+  bool listener_ensure();
   /* A Block Ack receive session with `peer` (ForbiddenItlwm's awdlBaHandle):
    * a firmware station for the peer, bound to the listener, and an immediate
    * BA agreement on `tid`. The firmware then answers aggregates by itself. */
@@ -311,6 +327,7 @@ private:
   int mld_mac_cmd(uint32_t action, const uint8_t *address = nullptr);
   int mld_link_add();
   int mld_link_modify(bool active, uint32_t modify_mask, const uint8_t *address = nullptr);
+  int mld_link_remove();
   int mld_add_monitor_sta();
   int mld_sta_mac_cmd(uint32_t action, bool assoc);
   int mld_sta_link_add();
@@ -328,6 +345,12 @@ private:
   int bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t window, uint32_t &baid);
   int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
   int bz_session_protect(unsigned link_id, unsigned mac_id, uint32_t duration_tu);
+  /* BE201 late listener: add or remove MAC 0, link 0, station 2 and its queue
+   * while PHY 0 stays (docs/BE200.md §6, BE201-late-listener-design.md 2.3/2.4). */
+  bool listener_add();
+  bool listener_suspend(const char *reason);
+  bool listener_drop(bool flush);
+  bool bz_step_ok(const char *step);
   std::string bz_boot_regs(); /* FSEQ/IML/ROM status; caller holds nic_lock */
   /* 0: healthy, 1: firmware/DMA error, 2: the device dropped off the bus.
    * `what` describes the registers when not healthy. On Bz the old SW_ERR
@@ -441,6 +464,10 @@ private:
   /* Monitor state */
   bool _phy_added = false, _mac_added = false, _binding_added = false,
        _link_added = false, _link_active = false, _sta_added = false, _queue_enabled = false;
+  /* The BE201 late listener: a station runs beside it and its MAC 0/link 0/
+   * station 2/queue are created only after association; a firmware scan can
+   * defer that add. Both are false on every other card. */
+  bool _station_beside = false, _listener_pending = false;
   uint8_t _channel = 0;
   unsigned _width = 20;
   std::array<uint8_t, 6> _address{};

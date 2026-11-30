@@ -233,7 +233,9 @@ int IwxDevice::mld_sec_key_remove(uint32_t key_id, uint32_t key_flags) {
 
 bool IwxDevice::sta_join(const StaParams &p) {
   if (use_mld()) {
-    if (!_queue_enabled) return false; /* the listener comes first */
+    /* Normally the listener comes first. BE201 defers its MAC 0/link 0 until
+     * after this station's link is active (docs/BE200.md §6). */
+    if (!_queue_enabled && !(late_listener() && _station_beside)) return false;
     sta_leave();
     _sta = p;
     _sta_shared_binding = false;
@@ -448,13 +450,17 @@ bool IwxDevice::sta_associated(uint16_t aid, uint8_t dtim_period) {
                          std::to_string(e2) + ")"
                     : "station: power save on, the radio is free for AWDL");
     }
-    nic_unlock();
     if (err) {
+      nic_unlock();
       _log("station: MLD association update refused (" + std::to_string(err) + ")");
       return false;
     }
     _sta_assoc = true;
     _log("station: associated, AID " + std::to_string(_sta_aid));
+    /* The client's link is active: the BE201 listener may now take MAC 0,
+     * link 0, station 2 and its queue. */
+    listener_ensure();
+    nic_unlock();
     return true;
   }
   if (!nic_lock()) return false;

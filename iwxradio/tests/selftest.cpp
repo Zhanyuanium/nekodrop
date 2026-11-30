@@ -101,37 +101,53 @@ int main(int argc, char **argv) {
   EXPECT_SIZE(iwx_scan_config, 12);          /* SCAN_CONFIG_DB_CMD_API_S_5 */
 
   /* Card selection (cards.h), with register values as iwx keeps them. */
-  struct CardCase { uint16_t dev; uint32_t hw_rev, rf_id; const char *fw; bool ax210, bz, integrated; };
+  struct CardCase { uint16_t dev; uint32_t hw_rev, rf_id; const char *fw; bool ax210, bz, integrated, late; };
   const CardCase cases[] = {
-      {0x43F0, 0x354, 0x0010a100, "iwlwifi-QuZ-a0-hr-b0-68.ucode", false, false, true}, /* this project's AX201 */
-      {0xA0F0, 0x334, 0x0010a100, "iwlwifi-Qu-b0-hr-b0-68.ucode", false, false, true},
-      {0x34F0, 0x338, 0x0010a100, "iwlwifi-Qu-c0-hr-b0-68.ucode", false, false, true},
-      {0x02F0, 0x354, 0x00108000, "iwlwifi-QuZ-a0-jf-b0-68.ucode", false, false, true},  /* 9560 on QuZ */
-      {0x2723, 0x340, 0x0010a100, "iwlwifi-cc-a0-68.ucode", false, false, false},        /* AX200 */
-      {0x2725, 0x420, 0x0010d000, "iwlwifi-ty-a0-gf-a0-68.ucode", true, false, false},   /* AX210: discrete */
-      {0x7AF0, 0x370, 0x0010d000, "iwlwifi-so-a0-gf-a0-68.ucode", true, false, true},    /* AX211 */
-      {0x51F0, 0x370, 0x1010d000, "iwlwifi-so-a0-gf4-a0-68.ucode", true, false, true},   /* AX411 */
-      {0x272B, 0x470, 0x00112000, "iwlwifi-gl-c0-fm-c0-100.ucode", true, true, false},   /* BE200: discrete Gl/Fm */
-      {0x272B, 0x470, 0x0010d000, nullptr, true, true, false},                           /* Gl with non-FM radio */
-      {0x7740, 0x460, 0x0010a000, "iwlwifi-bz-b0-hr-b0-100.ucode", true, true, true},     /* AX203 on Arrow Lake */
-      {0x7740, 0x460, 0x2010d000, "iwlwifi-bz-b0-gf-a0-100.ucode", true, true, true},     /* AX211 on Arrow Lake (#30) */
-      {0x7740, 0x460, 0x00112000, nullptr, true, true, true},                            /* Bz with a Wi-Fi 7 radio */
-      {0x7740, 0x4B0, 0x0010a000, nullptr, true, true, true},                            /* Bz_W is BE201-only */
-      {0xA840, 0x460, 0x00112000, "iwlwifi-bz-b0-fm-c0-100.ucode", true, true, true},    /* BE201: Bz/FM */
-      {0xA840, 0x4B0, 0x00112000, "iwlwifi-bz-b0-fm-c0-100.ucode", true, true, true},    /* BE201: Bz_W/FM */
-      {0xA840, 0x460, 0x0010a000, nullptr, true, true, true},                            /* BE201 with HR radio */
-      {0xA840, 0x460, 0x0010d000, nullptr, true, true, true},                            /* BE201 with GF radio */
-      {0x2726, 0x420, 0x0010d000, nullptr, true, false, true},                           /* SnJ: no firmware */
-      {0x1234, 0x354, 0x0010a100, nullptr, false, false, true},
+      {0x43F0, 0x354, 0x0010a100, "iwlwifi-QuZ-a0-hr-b0-68.ucode", false, false, true, false}, /* this project's AX201 */
+      {0xA0F0, 0x334, 0x0010a100, "iwlwifi-Qu-b0-hr-b0-68.ucode", false, false, true, false},
+      {0x34F0, 0x338, 0x0010a100, "iwlwifi-Qu-c0-hr-b0-68.ucode", false, false, true, false},
+      {0x02F0, 0x354, 0x00108000, "iwlwifi-QuZ-a0-jf-b0-68.ucode", false, false, true, false},  /* 9560 on QuZ */
+      {0x2723, 0x340, 0x0010a100, "iwlwifi-cc-a0-68.ucode", false, false, false, false},        /* AX200 */
+      {0x2725, 0x420, 0x0010d000, "iwlwifi-ty-a0-gf-a0-68.ucode", true, false, false, false},   /* AX210: discrete */
+      {0x7AF0, 0x370, 0x0010d000, "iwlwifi-so-a0-gf-a0-68.ucode", true, false, true, false},    /* AX211 */
+      {0x51F0, 0x370, 0x1010d000, "iwlwifi-so-a0-gf4-a0-68.ucode", true, false, true, false},   /* AX411 */
+      {0x272B, 0x470, 0x00112000, "iwlwifi-gl-c0-fm-c0-100.ucode", true, true, false, false},   /* BE200: discrete Gl/Fm */
+      {0x272B, 0x470, 0x0010d000, nullptr, true, true, false, false},                           /* Gl with non-FM radio */
+      {0x7740, 0x460, 0x0010a000, "iwlwifi-bz-b0-hr-b0-100.ucode", true, true, true, false},     /* AX203 on Arrow Lake */
+      {0x7740, 0x460, 0x2010d000, "iwlwifi-bz-b0-gf-a0-100.ucode", true, true, true, false},     /* AX211 on Arrow Lake (#30) */
+      {0x7740, 0x460, 0x00112000, nullptr, true, true, true, false},                            /* Bz with a Wi-Fi 7 radio */
+      {0x7740, 0x4B0, 0x0010a000, nullptr, true, true, true, false},                            /* Bz_W is BE201-only */
+      {0xA840, 0x460, 0x00112000, "iwlwifi-bz-b0-fm-c0-100.ucode", true, true, true, true},     /* BE201: Bz/FM, late listener */
+      {0xA840, 0x4B0, 0x00112000, "iwlwifi-bz-b0-fm-c0-100.ucode", true, true, true, true},     /* BE201: Bz_W/FM */
+      {0xA840, 0x460, 0x0010a000, nullptr, true, true, true, false},                            /* BE201 with HR radio */
+      {0xA840, 0x460, 0x0010d000, nullptr, true, true, true, false},                            /* BE201 with GF radio */
+      {0x2726, 0x420, 0x0010d000, nullptr, true, false, true, false},                           /* SnJ: no firmware */
+      {0x1234, 0x354, 0x0010a100, nullptr, false, false, true, false},
   };
   for (const auto &k : cases) {
     const CardInfo c = cards::select(k.dev, k.hw_rev, k.rf_id);
     const bool ok = k.fw ? (c.known && c.firmware == k.fw && c.ax210 == k.ax210 && c.bz == k.bz &&
-                            c.integrated == k.integrated)
-                         : !c.known;
+                            c.integrated == k.integrated && c.late_listener == k.late)
+                         : (!c.known && !c.late_listener);
     std::printf("%s card %04x rev %03x rf %08x -> %s%s\n", ok ? "ok  " : "FAIL", k.dev, k.hw_rev, k.rf_id,
                 c.known ? c.firmware.c_str() : "unsupported: ", c.known ? "" : c.why.c_str());
     if (!ok) failures++;
+  }
+  {
+    /* Only the BE201 FM card defers its listener; the Bz cards that share the
+     * MLD code (BE200, AX203) and the Qu/So families must not. */
+    const CardInfo late_card = cards::select(0xA840, 0x460, 0x00112000);
+    const CardInfo be200_card = cards::select(0x272B, 0x470, 0x00112000);
+    const CardInfo ax203_card = cards::select(0x7740, 0x460, 0x0010a000);
+    const CardInfo qu_card = cards::select(0x43F0, 0x354, 0x0010a100);
+    const CardInfo so_card = cards::select(0x7AF0, 0x370, 0x0010d000);
+    if (!late_card.late_listener || be200_card.late_listener || ax203_card.late_listener ||
+        qu_card.late_listener || so_card.late_listener) {
+      std::printf("FAIL late_listener is BE201/FM only\n");
+      failures++;
+    } else {
+      std::printf("ok   late_listener is BE201/FM only\n");
+    }
   }
   {
     const CardInfo c = cards::select(0x272B, 0x470, 0x00112000);
