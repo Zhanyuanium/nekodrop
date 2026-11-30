@@ -11,10 +11,12 @@
 ### 中文
 
 - **新增 Intel BE201（`8086:A840`，Wi-Fi 7，CNVi）实验性支持，按需模式**（[#165](https://github.com/zheznanohana/nekodrop/issues/165)）：沿用 AX203 的集成 CNVi 启动流程和 BE200 的 FM 射频 / MLD 路径，固件为 linux-firmware 的 `iwlwifi-bz-b0-fm-c0-100`（内嵌 PNVM）。只有 `A840` 走新路径，其他网卡不受影响。同一 ID 的 BE211（WH 射频）固件不同，安装器会按设备名拒绝。已在一台真机上验证与 iPhone、Mac 双向 AirDrop 可用（发送约 2–4 MB/s，接收最高约 8 MB/s，MLD 路径还没有 A-MPDU）；同时连 Wi-Fi 还没有试，欢迎提交诊断报告。
+- **Intel BE201 / BE200 的同时连 Wi-Fi 为什么还不能用，已定位**（[#153](https://github.com/zheznanohana/nekodrop/issues/153)）：在 BE201 真机上复现了同样的固件崩溃，逐项排除后发现固件（`bz-b0-fm-c0-100`）不接受“第二个 PHY 上下文”上的 Wi-Fi 客户端链路，监听端和客户端必须共用一个 PHY（分时切换信道）。同时连 Wi-Fi 仍然关闭；日志里新增了站点启动各步骤的详细信息。细节见 [docs/BE200.md](docs/BE200.md)。
 
 ### English
 
 - **Experimental Intel BE201 (`8086:A840`, Wi-Fi 7, CNVi), on demand** ([#165](https://github.com/zheznanohana/nekodrop/issues/165)): the AX203's integrated-CNVi boot with the BE200's FM radio / MLD path, using linux-firmware's `iwlwifi-bz-b0-fm-c0-100` (PNVM embedded). Only `A840` takes the new path; other cards are unchanged. BE211 (WH radio) shares the ID but needs other firmware, so the installer refuses it by device name. AirDrop verified both ways with an iPhone and a Mac on one real PC (sending about 2–4 MB/s, receiving up to about 8 MB/s; the MLD path has no A-MPDU yet); Concurrent has not been tried; diagnostic reports welcome.
+- **Why Concurrent still does not work on the BE201 / BE200, narrowed down** ([#153](https://github.com/zheznanohana/nekodrop/issues/153)): the same firmware fault reproduces on a real BE201; ruling things out one by one showed that the firmware (`bz-b0-fm-c0-100`) does not accept a Wi-Fi client link on a second PHY context, so the listener and the client must share one PHY (time-sharing the channel). Concurrent stays off; the station's bring-up steps are now logged in detail. See [docs/BE200.md](docs/BE200.md).
 
 ---
 
