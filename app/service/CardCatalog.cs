@@ -93,7 +93,7 @@ public static class CardCatalog
      * demand until that is fixed on hardware. */
     static readonly AdapterCapabilities Be200Caps = new(false, false, false, false, 0x2000);
     // Concurrent Wi-Fi is being trialled on real BE201 hardware; default to OnDemand.
-    static readonly AdapterCapabilities Be201Caps = new(false, false, false, false, 0x2000);
+    static readonly AdapterCapabilities Be201Caps = new(true, false, false, false, 0x2000);
 
     /* The card completes no frame that waits for an acknowledgement on 2.4 GHz
      * (mtradio's --test-kinds), and a station's every frame does: 5 GHz only. */
