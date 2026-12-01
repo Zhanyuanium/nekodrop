@@ -75,7 +75,7 @@ bool IwxDevice::umac_scan(const uint8_t *channels, size_t count, const uint8_t *
   gp.adwell_max_budget = htole16(active ? kAdwellBudgetDirected : kAdwellBudgetFull);
   gp.scan_priority = htole32(IWX_SCAN_PRIORITY_EXT_6);
   /* Associated or listening: leave the home channel for short slices. */
-  const uint32_t slice = htole32(_sta_assoc || _queue_enabled ? 120 : 0);
+  const uint32_t slice = htole32(_sta_assoc || _queue_enabled || (late_listener() && _phy_added) ? 120 : 0);
   gp.max_out_of_time[IWX_SCAN_LB_LMAC_IDX] = slice;
   gp.suspend_time[IWX_SCAN_LB_LMAC_IDX] = slice;
   if (_fw.has_capa(IWX_UCODE_TLV_CAPA_CDB_SUPPORT)) {

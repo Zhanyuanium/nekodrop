@@ -1364,6 +1364,7 @@ bool IwxDevice::stop() {
   _open = false;
   _phy_added = _mac_added = _binding_added = _link_added = _link_active = _sta_added = _queue_enabled = false;
   _station_beside = _listener_pending = false;
+  _listener_epoch = 0;
   _sta_link_added = _sta_link_active = _sta_paused = false;
   _use_mld = false;
   _ba_station = _agg_queue_enabled = _agg_active = false;
@@ -1649,21 +1650,33 @@ void IwxDevice::bz_recount_ba_tids() {
 
 /* Takes one peer's station down: its sessions, then the entry (Linux removes
  * the queues before the station). */
-void IwxDevice::bz_peer_drop(unsigned slot) {
+bool IwxDevice::bz_peer_drop(unsigned slot) {
   BzPeer &p = _bz_peers[slot];
-  if (!p.used) return;
+  if (!p.used) return true;
   const unsigned sta = IWX_BZ_PEER_STA_ID + slot;
   for (unsigned t = 0; t < 8; t++)
     if ((p.valid >> t) & 1) {
       /* The session's buffered frames go up before the firmware can reuse
        * the BAID for someone else. */
-      if (!bz_baid_remove(p.baid[t], t, sta)) _reorder.close(p.baid[t]);
+      const int err = bz_baid_remove(p.baid[t], t, sta);
+      if (!err) {
+        _reorder.close(p.baid[t]);
+        if (late_listener()) {
+          p.valid &= static_cast<uint8_t>(~(1u << t));
+          bz_recount_ba_tids();
+        }
+      }
+      if (late_listener() && !listener_step_ok("peer RX_BAID_ALLOCATION REMOVE", err)) return false;
     }
   iwx_remove_sta_cmd rm{};
   rm.sta_id = htole32(sta);
-  send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD), &rm, sizeof(rm), false, nullptr);
-  p = BzPeer{};
-  bz_recount_ba_tids();
+  const int err = send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD),
+                           &rm, sizeof(rm), late_listener(), nullptr);
+  if (!late_listener() || !err) {
+    p = BzPeer{};
+    bz_recount_ba_tids();
+  }
+  return !late_listener() || listener_step_ok("peer STA_REMOVE", err);
 }
 
 /* Slot of `peer` in _bz_peers, adding its station (evicting the least
@@ -1686,7 +1699,7 @@ int IwxDevice::bz_peer_station(const uint8_t peer[6]) {
                     "(station %u)",
                     kBzPeers, a[0], a[1], a[2], a[3], a[4], a[5], IWX_BZ_PEER_STA_ID + oldest);
       _log(b);
-      bz_peer_drop(static_cast<unsigned>(oldest));
+      if (!bz_peer_drop(static_cast<unsigned>(oldest))) return -1;
       free_slot = oldest;
     }
     const unsigned sta = IWX_BZ_PEER_STA_ID + static_cast<unsigned>(free_slot);
@@ -2490,12 +2503,13 @@ int IwxDevice::enable_queue(TxRing &ring, uint8_t sta_id, uint8_t tid) {
 int IwxDevice::disable_queue(uint8_t sta_id, uint8_t tid) {
   if (!use_mld()) return 0;
   const uint8_t ver = cmd_version(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD);
-  if (ver == IWX_FW_CMD_VER_UNKNOWN || ver == 0) return 0;
+  if (ver == IWX_FW_CMD_VER_UNKNOWN || ver == 0) return late_listener() ? EIO : 0;
   iwx_scd_queue_cfg_cmd cmd{};
   cmd.operation = htole32(IWX_SCD_QUEUE_REMOVE);
   cmd.u.remove.sta_mask = htole32(1u << sta_id);
   cmd.u.remove.tid = htole32(tid);
-  return send_cmd(IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD), &cmd, sizeof(cmd), false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD),
+                  &cmd, sizeof(cmd), late_listener(), nullptr);
 }
 
 int IwxDevice::mld_mac_cmd(uint32_t action, const uint8_t *address) {
@@ -2521,7 +2535,8 @@ int IwxDevice::mld_mac_cmd(uint32_t action, const uint8_t *address) {
                                IWX_MAC_CFG_FILTER_ACCEPT_BEACON);
     cmd.he_support = htole16(1);
   }
-  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MAC_CONFIG_CMD), &cmd, sizeof(cmd), false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MAC_CONFIG_CMD),
+                  &cmd, sizeof(cmd), late_listener(), nullptr);
 }
 
 int IwxDevice::mld_link_add() {
@@ -2532,7 +2547,8 @@ int IwxDevice::mld_link_add() {
   cmd.phy_id = htole32(IWX_FW_CTXT_INVALID);
   std::memcpy(cmd.local_link_addr, _address.data(), 6);
   cmd.spec_link_id = 0;
-  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD), &cmd, sizeof(cmd), false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD),
+                  &cmd, sizeof(cmd), late_listener(), nullptr);
 }
 
 int IwxDevice::mld_link_remove() {
@@ -2541,7 +2557,7 @@ int IwxDevice::mld_link_remove() {
   cmd.link_id = htole32(0);
   cmd.phy_id = htole32(IWX_FW_CTXT_INVALID);
   cmd.spec_link_id = 0;
-  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD), &cmd, sizeof(cmd), false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD), &cmd, sizeof(cmd), true, nullptr);
 }
 
 int IwxDevice::mld_link_modify(bool active, uint32_t modify_mask, const uint8_t *address) {
@@ -2586,7 +2602,8 @@ int IwxDevice::mld_link_modify(bool active, uint32_t modify_mask, const uint8_t 
   cmd.bi = htole32(100);
   cmd.dtim_interval = htole32(100);
   cmd.spec_link_id = 0;
-  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD), &cmd, sizeof(cmd), false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD),
+                  &cmd, sizeof(cmd), late_listener(), nullptr);
 }
 
 int IwxDevice::mld_add_monitor_sta() {
@@ -2598,7 +2615,7 @@ int IwxDevice::mld_add_monitor_sta() {
   const uint8_t ver = cmd_version(IWX_MAC_CONF_GROUP, IWX_STA_CONFIG_CMD);
   const size_t sz =
       (ver != IWX_FW_CMD_VER_UNKNOWN && ver > 1) ? sizeof(iwx_sta_cfg_cmd_v2) : sizeof(iwx_sta_cfg_cmd_v1);
-  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_CONFIG_CMD), &cmd, sz, false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_CONFIG_CMD), &cmd, sz, late_listener(), nullptr);
 }
 
 int IwxDevice::monitor_smart_fifo(uint32_t state) {
@@ -2781,90 +2798,66 @@ bool IwxDevice::start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t
 
 /* ---- BE201 late listener: the sequence of docs/BE200.md §6 ---- */
 
-bool IwxDevice::bz_step_ok(const char *step) {
-  if (!bz()) return true;
-  std::string what;
-  if (!fw_error_state(what)) return true;
-  _log(std::string("Bz error latched after ") + step + ": " + what);
-  return false;
+iwx_listener::State IwxDevice::listener_state() const {
+  bool objects = _mac_added || _link_added || _link_active || _sta_added || _queue_enabled;
+  for (const auto &peer : _bz_peers) objects |= peer.used;
+  return iwx_listener::state(_phy_added, objects);
+}
+
+bool IwxDevice::listener_step_ok(const char *step, int result) {
+  _log(std::string("station: listener ") + step + " -> " + std::to_string(result));
+  check_health();
+  return result == 0 && healthy();
+}
+
+void IwxDevice::listener_require_reset() {
+  if (!_fw_error)
+    _log("station: listener state uncertain; the radio must restart");
+  _fw_error = true;
 }
 
 /* Adds MAC 0, link 0, station 2 and the AWDL TX queue while PHY 0 stays.
- * Every result is logged and the firmware checked; on a failure the objects
- * created so far are removed again in reverse order, leaving PhyOnly. */
-bool IwxDevice::listener_add() {
-  if (!late_listener() || !use_mld()) return true;
-  if (_mac_added && _queue_enabled) return true;
-  if (_mac_added || _link_added || _sta_added) {
-    _log("station: listener add skipped, a partial listener is present");
-    return false;
-  }
-  if (_fw_error) return false;
-  if (!nic_lock()) return false;
+ * Roll back known additions on rejection. A timeout or failed rollback leaves
+ * ownership uncertain, in which case only a radio reset can clear it. */
+bool IwxDevice::listener_add(const char *reason) {
+  if (!healthy() || listener_state() != iwx_listener::State::PhyOnly || !nic_lock()) return false;
   int err = mld_mac_cmd(IWX_FW_CTXT_ACTION_ADD);
-  if (err) {
-    _log("station: listener MAC 0 add failed (" + std::to_string(err) + ")");
-  } else {
-    _mac_added = true;
-    _log("station: listener MAC 0 add ok");
-    if (!bz_step_ok("MAC_CONFIG_CMD")) err = EIO;
-  }
-  if (!err) {
+  _mac_added = err == 0;
+  bool ok = listener_step_ok("MAC_CONFIG ADD", err);
+  if (ok) {
     err = mld_link_add();
-    if (err) {
-      _log("station: listener link 0 add failed (" + std::to_string(err) + ")");
-    } else {
-      _link_added = true;
-      _log("station: listener link 0 add ok");
-      if (!bz_step_ok("LINK_CONFIG_CMD(ADD)")) err = EIO;
-    }
+    _link_added = err == 0;
+    ok = listener_step_ok("LINK_CONFIG ADD", err);
   }
-  if (!err) {
+  if (ok) {
     err = mld_link_modify(false, 0);
-    if (err) {
-      _log("station: listener PHY 0 bind failed (" + std::to_string(err) + ")");
-    } else {
-      _log("station: listener PHY 0 bind ok");
-      if (!bz_step_ok("LINK_CONFIG_CMD(BIND)")) err = EIO;
-    }
+    ok = listener_step_ok("LINK_CONFIG bind", err);
   }
-  if (!err) {
+  if (ok) {
     err = mld_link_modify(true, IWX_LINK_CONTEXT_MODIFY_ACTIVE | IWX_LINK_CONTEXT_MODIFY_RATES_INFO);
-    if (err) {
-      _log("station: listener link 0 activate failed (" + std::to_string(err) + ")");
-    } else {
-      _link_active = true;
-      _log("station: listener link 0 active ok");
-      if (!bz_step_ok("LINK_CONFIG_CMD(ACTIVATE)")) err = EIO;
-    }
+    _link_active = err == 0;
+    ok = listener_step_ok("LINK_CONFIG activate", err);
   }
-  if (!err) {
+  if (ok) {
     err = mld_add_monitor_sta();
-    if (err) {
-      _log("station: listener station 2 add failed (" + std::to_string(err) + ")");
-    } else {
-      _sta_added = true;
-      _log("station: listener station 2 ok");
-      if (!bz_step_ok("STA_CONFIG_CMD")) err = EIO;
-    }
+    _sta_added = err == 0;
+    ok = listener_step_ok("STA_CONFIG ADD", err);
   }
-  if (!err) {
+  if (ok) {
     err = enable_monitor_queue();
-    if (err) {
-      _log("station: listener queue add failed (" + std::to_string(err) + ")");
-    } else {
-      _queue_enabled = true;
-      if (!bz_step_ok("SCD_QUEUE_CONFIG_CMD")) err = EIO;
-    }
+    _queue_enabled = err == 0;
+    ok = listener_step_ok("SCD_QUEUE_CONFIG ADD", err);
   }
-  if (!err)
+  if (ok) {
     _log("listening on channel " + std::to_string(_channel) + " at " + std::to_string(_width) + " MHz");
-  else
-    _log("station: listener add failed (" + std::to_string(err) + "), removing the partial listener");
-  if (err) listener_drop(false);
+    _log(std::string("station: listener restored after ") + reason + " (queue " +
+         std::to_string(_dataq.qid) + ")");
+  } else {
+    _log(std::string("station: listener add failed after ") + reason);
+    if (err == ETIMEDOUT || !healthy() || !listener_drop(false)) listener_require_reset();
+  }
   nic_unlock();
-  if (err) check_health();
-  return err == 0;
+  return ok;
 }
 
 /* Removes the listener's objects in the suspend order of
@@ -2872,110 +2865,129 @@ bool IwxDevice::listener_add() {
  * link 0, MAC 0. PHY 0 stays. Stops at the first failed command and leaves
  * that object's flag set. Caller holds the NIC lock. */
 bool IwxDevice::listener_drop(bool flush) {
-  int err = 0;
-  for (unsigned slot = 0; slot < kBzPeers && !err; slot++) {
-    if (!_bz_peers[slot].used) continue;
-    bz_peer_drop(slot);
-    if (!bz_step_ok("STA_REMOVE_CMD(peer)")) err = EIO;
-  }
-  if (!err && flush && _queue_enabled) {
+  /* Suspend runs on the device thread. TX completions can still arrive
+   * during the flush; new TX submissions cannot run inside these commands. */
+  for (unsigned slot = 0; slot < kBzPeers; slot++)
+    if (!bz_peer_drop(slot)) return false;
+  if (flush && _queue_enabled) {
     iwx_tx_path_flush_cmd f{};
     f.sta_id = htole32(IWX_MONITOR_STA_ID);
     f.tid_mask = htole16(0xffff);
-    err = send_cmd(IWX_TXPATH_FLUSH, &f, sizeof(f), false, nullptr);
-    if (err) _log("station: listener TX flush failed (" + std::to_string(err) + ")");
-    else if (!bz_step_ok("TXPATH_FLUSH")) err = EIO;
+    const int err = send_cmd(IWX_TXPATH_FLUSH, &f, sizeof(f), true, nullptr);
+    if (!listener_step_ok("TXPATH_FLUSH", err)) return false;
   }
-  if (!err && _queue_enabled) {
-    _queue_enabled = false; /* no TX_CMD may name the queue once it goes */
-    err = disable_queue(IWX_MONITOR_STA_ID, static_cast<uint8_t>(bz() ? IWX_MAX_TID_COUNT : IWX_MGMT_TID));
-    if (err) {
-      _log("station: listener queue remove failed (" + std::to_string(err) + ")");
-    } else {
-      _log("station: listener queue removed");
-      if (!bz_step_ok("SCD_QUEUE_CONFIG_CMD(REMOVE)")) err = EIO;
-    }
+  if (_queue_enabled) {
+    const int err = disable_queue(IWX_MONITOR_STA_ID, IWX_MAX_TID_COUNT);
+    if (!err) _queue_enabled = false;
+    if (!listener_step_ok("SCD_QUEUE_CONFIG REMOVE", err)) return false;
   }
-  if (!err && _sta_added) {
+  if (_sta_added) {
     iwx_remove_sta_cmd rm{};
     rm.sta_id = htole32(IWX_MONITOR_STA_ID);
-    err = send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD), &rm, sizeof(rm), false, nullptr);
-    if (err) {
-      _log("station: listener station 2 remove failed (" + std::to_string(err) + ")");
-    } else {
-      _sta_added = false;
-      _log("station: listener station 2 removed");
-      if (!bz_step_ok("STA_REMOVE_CMD")) err = EIO;
-    }
+    const int err = send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD),
+                             &rm, sizeof(rm), true, nullptr);
+    if (!err) _sta_added = false;
+    if (!listener_step_ok("STA_REMOVE", err)) return false;
   }
-  if (!err && _link_active) {
-    err = mld_link_modify(false, IWX_LINK_CONTEXT_MODIFY_ACTIVE);
-    if (err) {
-      _log("station: listener link 0 deactivate failed (" + std::to_string(err) + ")");
-    } else {
-      _link_active = false;
-      _log("station: listener link 0 inactive");
-      if (!bz_step_ok("LINK_CONFIG_CMD(DEACTIVATE)")) err = EIO;
-    }
+  if (_link_active) {
+    const int err = mld_link_modify(false, IWX_LINK_CONTEXT_MODIFY_ACTIVE);
+    if (!err) _link_active = false;
+    if (!listener_step_ok("LINK_CONFIG deactivate", err)) return false;
   }
-  if (!err && _link_added) {
-    err = mld_link_remove();
-    if (err) {
-      _log("station: listener link 0 remove failed (" + std::to_string(err) + ")");
-    } else {
-      _link_added = false;
-      _log("station: listener link 0 removed");
-      if (!bz_step_ok("LINK_CONFIG_CMD(REMOVE)")) err = EIO;
-    }
+  if (_link_added) {
+    const int err = mld_link_remove();
+    if (!err) _link_added = false;
+    if (!listener_step_ok("LINK_CONFIG REMOVE", err)) return false;
   }
-  if (!err && _mac_added) {
-    err = mld_mac_cmd(IWX_FW_CTXT_ACTION_REMOVE);
-    if (err) {
-      _log("station: listener MAC 0 remove failed (" + std::to_string(err) + ")");
-    } else {
-      _mac_added = false;
-      _log("station: listener MAC 0 removed");
-      if (!bz_step_ok("MAC_CONFIG_CMD(REMOVE)")) err = EIO;
-    }
+  if (_mac_added) {
+    const int err = mld_mac_cmd(IWX_FW_CTXT_ACTION_REMOVE);
+    if (!err) _mac_added = false;
+    if (!listener_step_ok("MAC_CONFIG REMOVE", err)) return false;
   }
-  return err == 0;
+  return iwx_listener::may_activate_client(listener_state());
 }
 
 bool IwxDevice::listener_suspend(const char *reason) {
-  if (!late_listener() || !use_mld()) return true;
-  if (!_mac_added && !_link_added && !_queue_enabled) return true;
-  if (_fw_error) return false;
-  if (!nic_lock()) return false;
+  /* A pending fallback/add belongs to the previous association attempt. */
+  _listener_pending = false;
+  if (!healthy()) return false;
+  if (iwx_listener::may_activate_client(listener_state())) return true;
+  if (!nic_lock()) {
+    listener_require_reset();
+    return false;
+  }
+  ++_listener_epoch;
+  _log(std::string("station: listener suspending for ") + reason);
   const bool ok = listener_drop(true);
   nic_unlock();
   if (!ok) {
     _log(std::string("station: listener suspend for ") + reason + " failed");
-    check_health();
+    listener_require_reset();
     return false;
   }
   _log(std::string("station: listener suspended for ") + reason);
   return true;
 }
 
-bool IwxDevice::listener_ensure() {
-  if (!late_listener() || !use_mld()) return true;
-  if (_mac_added && _queue_enabled) {
+bool IwxDevice::listener_ensure(const char *reason) {
+  if (!late_listener()) return true;
+  if (!healthy() || !_phy_added) return false;
+  if (awdl_listener_ready()) {
     _listener_pending = false;
     return true;
   }
   if (_scan_running) {
-    /* The firmware scan owns the radio; radio_main adds the listener once it
-     * completes (BE201-late-listener-design.md 2.4). */
+    if (!_listener_pending) _log("station: listener waits for the firmware scan");
     _listener_pending = true;
     return true;
   }
   _listener_pending = false;
-  return listener_add();
+  return listener_add(reason);
+}
+
+bool IwxDevice::set_listener_channel(uint8_t channel, unsigned width_mhz) {
+  const bool restore = listener_state() == iwx_listener::State::Up;
+  const bool pending = _listener_pending;
+  const uint8_t old_channel = _channel;
+  const unsigned old_width = _width;
+  if (!nic_lock()) return false;
+  if (!listener_suspend("channel change")) {
+    nic_unlock();
+    return false;
+  }
+  _listener_pending = pending;
+  _channel = channel;
+  _width = width_mhz;
+  const int err = phy_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
+  const bool moved = listener_step_ok("PHY_CONTEXT MODIFY", err);
+  if (moved && (!restore || listener_ensure("channel change"))) {
+    nic_unlock();
+    _log("now on channel " + std::to_string(channel));
+    return true;
+  }
+
+  _channel = old_channel;
+  _width = old_width;
+  /* PHY_CONTEXT may already have succeeded if the separate RLC command
+   * failed. Restore both before restoring the listener on the old channel. */
+  if (err == ETIMEDOUT || !healthy() ||
+      !listener_step_ok("PHY_CONTEXT rollback", phy_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY)) ||
+      (restore && !listener_ensure("channel rollback")))
+    listener_require_reset();
+  nic_unlock();
+  return false;
 }
 
 bool IwxDevice::set_channel(uint8_t channel, unsigned width_mhz) {
   if (!_phy_added) return false;
   if (channel == _channel && width_mhz == _width) return true;
+  if (late_listener()) {
+    if ((_channel <= 14) != (channel <= 14)) {
+      _log("channel change across bands is not supported live");
+      return false;
+    }
+    return set_listener_channel(channel, width_mhz);
+  }
   const uint8_t old_channel = _channel;
   const unsigned old_width = _width;
   _channel = channel;
@@ -2996,11 +3008,7 @@ bool IwxDevice::set_channel(uint8_t channel, unsigned width_mhz) {
   }
   if (!nic_lock()) return false;
   int err;
-  if (late_listener() && !_mac_added) {
-    /* The late listener has only PHY 0 while the station joins: there is no
-     * link 0 to cycle, and PHY 0 may move on its own. */
-    err = phy_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
-  } else if (bz()) {
+  if (bz()) {
     /* MLD: the link holds the PHY, so a PHY modify under a live link fails
      * (138) and then takes the firmware down. Let the link go, move the PHY,
      * bind and activate again (Linux iwl_mld_change_chanctx). */
@@ -3027,6 +3035,15 @@ bool IwxDevice::set_channel(uint8_t channel, unsigned width_mhz) {
 
 bool IwxDevice::set_address(const uint8_t address[6]) {
   if (std::memcmp(address, _address.data(), 6) == 0) return true;
+  if (late_listener() && listener_state() == iwx_listener::State::Up) {
+    if (!listener_suspend("address change")) return false;
+    const auto old_address = _address;
+    std::memcpy(_address.data(), address, 6);
+    if (listener_ensure("address change")) return true;
+    _address = old_address;
+    if (healthy() && !listener_ensure("address rollback")) listener_require_reset();
+    return false;
+  }
   if (!_mac_added) {
     std::memcpy(_address.data(), address, 6);
     return true;

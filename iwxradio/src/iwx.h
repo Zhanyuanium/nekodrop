@@ -17,6 +17,7 @@
  * also runs poll(). Received frames are delivered from inside poll() and from
  * inside synchronous firmware commands. */
 #pragma once
+#include "iwx_listener.h"
 
 #include <array>
 #include <cstdint>
@@ -68,7 +69,10 @@ public:
   bool late_listener() const { return _card.late_listener; }
   /* True when AWDL can transmit and receive now: the late listener is up, or
    * the card always keeps its listener. */
-  bool awdl_listener_ready() const { return !late_listener() || (_mac_added && _queue_enabled); }
+  bool awdl_listener_ready() const {
+    return !late_listener() || (_mac_added && _queue_enabled && !_fw_error);
+  }
+  unsigned awdl_listener_epoch() const { return _listener_epoch; }
   unsigned awdl_tx_queue() const { return _dataq.qid; }
   /* radio_main tells the device whether a station will run beside the
    * listener before start_monitor. */
@@ -77,7 +81,7 @@ public:
   /* Adds the late listener after the station associated (or after a failed
    * station start); a no-op for every other card and while a firmware scan
    * runs (the add is then deferred to the main loop). */
-  bool listener_ensure();
+  bool listener_ensure(const char *reason);
   /* A Block Ack receive session with `peer` (ForbiddenItlwm's awdlBaHandle):
    * a firmware station for the peer, bound to the listener, and an immediate
    * BA agreement on `tid`. The firmware then answers aggregates by itself. */
@@ -340,17 +344,20 @@ private:
   /* Bz receive Block Ack: one firmware station per AWDL peer (stations
    * IWX_BZ_PEER_STA_ID..), and the firmware's BAID allocation/release. */
   int bz_peer_station(const uint8_t peer[6]);
-  void bz_peer_drop(unsigned slot);
+  bool bz_peer_drop(unsigned slot);
   void bz_recount_ba_tids();
   int bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t window, uint32_t &baid);
   int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
   int bz_session_protect(unsigned link_id, unsigned mac_id, uint32_t duration_tu);
   /* BE201 late listener: add or remove MAC 0, link 0, station 2 and its queue
    * while PHY 0 stays (docs/BE200.md §6, BE201-late-listener-design.md 2.3/2.4). */
-  bool listener_add();
+  iwx_listener::State listener_state() const;
+  bool listener_add(const char *reason);
   bool listener_suspend(const char *reason);
   bool listener_drop(bool flush);
-  bool bz_step_ok(const char *step);
+  bool listener_step_ok(const char *step, int result);
+  void listener_require_reset();
+  bool set_listener_channel(uint8_t channel, unsigned width_mhz);
   std::string bz_boot_regs(); /* FSEQ/IML/ROM status; caller holds nic_lock */
   /* 0: healthy, 1: firmware/DMA error, 2: the device dropped off the bus.
    * `what` describes the registers when not healthy. On Bz the old SW_ERR
@@ -468,6 +475,7 @@ private:
    * station 2/queue are created only after association; a firmware scan can
    * defer that add. Both are false on every other card. */
   bool _station_beside = false, _listener_pending = false;
+  unsigned _listener_epoch = 0; /* changes even for a synchronous suspend/re-create */
   uint8_t _channel = 0;
   unsigned _width = 20;
   std::array<uint8_t, 6> _address{};

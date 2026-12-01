@@ -9,6 +9,7 @@
 
 #include "../src/iwxreg.h"
 #include "../src/iwx_channel.h"
+#include "../src/iwx_listener.h"
 #include "../src/dma_runs.h"
 #include "../src/cards.h"
 #include "../src/fw.h"
@@ -148,6 +149,29 @@ int main(int argc, char **argv) {
     } else {
       std::printf("ok   late_listener is BE201/FM only\n");
     }
+  }
+  {
+    using iwx_listener::State;
+    using iwx_listener::may_activate_client;
+    using iwx_listener::state;
+    /* The same flag-derived guard that protects sta_join and sta_pause.
+     * A partial add/teardown also counts as Up until the last object is gone. */
+    const State events[] = {
+        state(false, false), // Absent: before start (or after stop)
+        state(true, false),  // PhyOnly: start with station; first activation
+        state(true, true),   // Up: associated or station failed; receiver available
+        state(true, false),  // PhyOnly: suspend for next join/resume/reconfiguration
+        state(true, false),  // PhyOnly: add waiting for the firmware scan
+        state(true, true),   // Up: add completed after association/scan
+        state(false, false), // Absent: stop
+    };
+    const State expected[] = {State::Absent, State::PhyOnly, State::Up, State::PhyOnly,
+                              State::PhyOnly, State::Up, State::Absent};
+    bool ok = !may_activate_client(state(false, true));
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++)
+      ok &= events[i] == expected[i] && may_activate_client(events[i]) == (expected[i] != State::Up);
+    std::printf("%s late listener state and client activation guard\n", ok ? "ok  " : "FAIL");
+    if (!ok) failures++;
   }
   {
     const CardInfo c = cards::select(0x272B, 0x470, 0x00112000);
