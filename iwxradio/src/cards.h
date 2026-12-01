@@ -23,6 +23,10 @@ struct CardInfo {
   bool imr = false;       /* IWX_PRPH_SCRATCH_IMR_DEBUG_EN (Linux's *_imr_trans_cfg) */
   bool ax201_sof_hr2 = false;
   bool tested = false;    /* run on real hardware by the project */
+  /* BE201 only: the firmware refuses the client's first LINK_CONFIG while the
+   * AWDL listener's MAC 0 exists, so this card creates PHY 0 at start-up and
+   * the rest of the listener after the station associates (docs/BE200.md §6). */
+  bool late_listener = false;
 };
 
 namespace cards {
@@ -155,6 +159,7 @@ inline CardInfo select(uint16_t device, uint32_t hw_rev, uint32_t rf_id, uint32_
       c.firmware = "iwlwifi-bz-b0-fm-c0-100.ucode";
       c.name = "Intel(R) Wi-Fi 7 BE201 320MHz";
       c.tested = false;
+      c.late_listener = true;
       c.known = true;
       return c;
     }

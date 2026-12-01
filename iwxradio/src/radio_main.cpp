@@ -934,6 +934,7 @@ int main(int argc, char **argv) {
       message.insert(message.end(), f.data, f.data + f.len);
       if (message.size() <= RADIO_LINK_MAX_PAYLOAD) pipe.queue_send(RADIO_LINK_RX, message);
     });
+    if constexpr (std::is_same_v<Dev, IwxDevice>) dev.set_station_beside(sta != nullptr);
     if (!dev.start_monitor(opt.channel, opt.width, dev.hw_address().data())) {
       log_line("could not start listening");
       failed = true;
@@ -951,6 +952,11 @@ int main(int argc, char **argv) {
         log_line("station: " + err);
         log_line("event: wifi failed");
         sta.reset();
+        /* BE201: with the station gone the deferred listener must come up,
+         * so AirDrop is not left deaf. */
+        if constexpr (std::is_same_v<Dev, IwxDevice>) {
+          if (dev.late_listener()) dev.listener_ensure("station start failure");
+        }
       } else {
         tap_thread = std::thread([&] {
           std::vector<uint8_t> eth;
@@ -1231,9 +1237,39 @@ int main(int argc, char **argv) {
     uint64_t loop_rounds = 0, loop_us_max = 0, loop_us_sum = 0, loop_mark = now_us();
     std::deque<std::pair<uint64_t, uint64_t>> stall_hist; /* station packets in, out at each report */
     WifiStation::State published_wifi = WifiStation::State::Idle;
+    /* BE201's listener starts down (PHY 0 only) and goes up after association;
+     * other cards and backends have it from the start. */
+    bool listener_ready = true;
+    unsigned listener_epoch = 0;
+    const auto update_listener = [&] {
+      if constexpr (std::is_same_v<Dev, IwxDevice>) {
+        if (!dev.late_listener()) return;
+        const bool ready_now = dev.awdl_listener_ready();
+        const unsigned epoch_now = dev.awdl_listener_epoch();
+        const bool replaced = epoch_now != listener_epoch;
+        if (replaced || (listener_ready && !ready_now)) {
+          /* A synchronous address/channel change can replace the queue between
+           * observations. Frames and TX slots from the old queue expire here. */
+          const size_t dropped = uq.size() + mcastq.size();
+          uq.clear();
+          mcastq.clear();
+          inflight = 0;
+          uq_dropped += dropped;
+          addba_pending.clear();
+          delba_pending.clear();
+          log_line("station: AWDL listener down: " + std::to_string(dropped) + " frames dropped");
+        }
+        if (ready_now && (!listener_ready || replaced))
+          log_line("station: AWDL listener up: queue " + std::to_string(dev.awdl_tx_queue()));
+        listener_ready = ready_now;
+        listener_epoch = epoch_now;
+      }
+    };
+    if constexpr (std::is_same_v<Dev, IwxDevice>) listener_ready = !dev.late_listener();
     Request req;
     while (!stopping() && dev.healthy()) {
       bool busy = dev.poll() > 0;
+      update_listener();
       if (bz_card && !mcastq.empty()) {
         /* In the peer's listening window, or after holding it long enough. */
         const uint64_t t = now_us();
@@ -1250,6 +1286,10 @@ int main(int argc, char **argv) {
       for (int n = 0; n < 128 && (inbox.pop(req) || (pipe.pop_shm_tx(req.payload) && (req.type = RADIO_LINK_TX, true))); n++) {
         busy = true;
         if (req.type == RADIO_LINK_TX) {
+          if (!listener_ready) {
+            uq_dropped++;
+            continue;
+          }
           RadiotapInfo rt;
           if (!parse_radiotap(req.payload.data(), req.payload.size(), rt)) continue;
           const uint8_t *frame = req.payload.data() + rt.length;
@@ -1338,6 +1378,7 @@ int main(int argc, char **argv) {
           if (sta) sta->on_ethernet(req.payload.data(), req.payload.size());
         } else if (req.type == RADIO_LINK_SET_ADDRESS && req.payload.size() == 6) {
           const bool updated = dev.set_address(req.payload.data());
+          update_listener();
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             if (dev.uses_mld_listener() && !updated) {
               log_line("could not set the firmware's AWDL address");
@@ -1355,12 +1396,17 @@ int main(int argc, char **argv) {
         } else if (req.type == RADIO_LINK_SET_CHANNEL && req.payload.size() == 1) {
           const uint8_t ch = req.payload[0];
           dev.set_channel(ch, ch <= 14 ? 20 : opt.width);
+          update_listener();
         }
       }
       if (sta && sta->flush_tx()) busy = true;
       if (stopping()) break;
       /* Block Ack: open the firmware session, then answer from our queue. The
        * peer repeats its request until it hears an answer. */
+      if (!listener_ready) {
+        addba_pending.clear();
+        delba_pending.clear();
+      }
       if constexpr (caps.supports_rx_ba) {
         while (!addba_pending.empty()) {
           const awdl::AddbaRequest r = addba_pending.front();
@@ -1729,6 +1775,9 @@ int main(int argc, char **argv) {
          * (Codex review #14). */
         if (sta->state() != published_wifi) {
           published_wifi = sta->state();
+          if constexpr (std::is_same_v<Dev, IwxDevice>)
+            if (dev.late_listener() && published_wifi == WifiStation::State::Failed)
+              dev.listener_ensure("station failure");
           /* Before "failed", so the service knows the cause when it sees the failure (#97). */
           if (published_wifi == WifiStation::State::Failed && !sta->unsupported().empty())
             log_line("event: wifi-unsupported " + sta->unsupported());
@@ -1747,7 +1796,10 @@ int main(int argc, char **argv) {
       }
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
         if (dev.keep_on_channel()) busy = true;
+        /* A listener add deferred while a firmware scan ran. */
+        if (dev.listener_pending() && !dev.scan_running()) dev.listener_ensure("firmware scan");
       }
+      update_listener();
       if (pump()) busy = true;
       if (inflight > 0 || !uq.empty() || !agg.wait.empty() || agg_queued() > 0) busy = true;
       {

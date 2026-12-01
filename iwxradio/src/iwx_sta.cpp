@@ -103,7 +103,8 @@ int IwxDevice::mld_sta_mac_cmd(uint32_t action, bool assoc) {
     cmd.he_support = htole16(1);
     cmd.nic_not_ack_enabled = htole32(1);
   }
-  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MAC_CONFIG_CMD), &cmd, sizeof(cmd), false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MAC_CONFIG_CMD),
+                  &cmd, sizeof(cmd), late_listener(), nullptr);
 }
 
 int IwxDevice::mld_sta_link_add() {
@@ -118,6 +119,11 @@ int IwxDevice::mld_sta_link_add() {
 }
 
 int IwxDevice::mld_sta_link_modify(bool active, uint32_t modify_mask) {
+  if (late_listener() && active && !_sta_link_active &&
+      !iwx_listener::may_activate_client(listener_state())) {
+    _log("station: refusing to activate client link 1 with the AWDL listener present");
+    return EBUSY;
+  }
   iwx_link_config_cmd cmd{};
   cmd.action = htole32(IWX_FW_CTXT_ACTION_MODIFY);
   cmd.link_id = htole32(kStaLink);
@@ -178,7 +184,8 @@ int IwxDevice::mld_sta_link_modify(bool active, uint32_t modify_mask) {
                   static_cast<unsigned>(le32toh(cmd.ofdm_rates)), static_cast<unsigned>(le32toh(cmd.cck_rates)));
     _log(diag);
   }
-  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD), &cmd, sizeof(cmd), false, nullptr);
+  return send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD),
+                  &cmd, sizeof(cmd), late_listener(), nullptr);
 }
 
 int IwxDevice::mld_sta_link_remove() {
@@ -233,11 +240,17 @@ int IwxDevice::mld_sec_key_remove(uint32_t key_id, uint32_t key_flags) {
 
 bool IwxDevice::sta_join(const StaParams &p) {
   if (use_mld()) {
-    if (!_queue_enabled) return false; /* the listener comes first */
+    /* Normally the listener comes first. BE201 defers its MAC 0/link 0 until
+     * after this station's link is active (docs/BE200.md §6). */
+    if (!_queue_enabled && !(late_listener() && _station_beside)) return false;
     sta_leave();
+    if (late_listener() && !listener_suspend("station join")) return false;
     _sta = p;
     _sta_shared_binding = false;
-    if (!nic_lock()) return false;
+    if (!nic_lock()) {
+      if (late_listener()) listener_ensure("station join failure");
+      return false;
+    }
     char diag[224];
     plat_snprintf(diag, sizeof(diag),
                   "station: MLD join diag: listener addr %02x:%02x:%02x:%02x:%02x:%02x, "
@@ -275,7 +288,10 @@ bool IwxDevice::sta_join(const StaParams &p) {
                                           IWX_LINK_CONTEXT_MODIFY_RATES_INFO |
                                           IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS);
       if (err) _log("station: MLD link activate refused (" + std::to_string(err) + ")");
-      else _sta_link_active = true;
+      else {
+        _sta_link_active = true;
+        if (late_listener()) _log("station: MLD client link 1 active");
+      }
     }
     if (!err) {
       err = mld_sta_cfg_ap(false);
@@ -303,7 +319,12 @@ bool IwxDevice::sta_join(const StaParams &p) {
     }
     nic_unlock();
     if (err) {
+      if (late_listener() && err == ETIMEDOUT) {
+        check_health();
+        listener_require_reset();
+      }
       sta_leave();
+      if (late_listener()) listener_ensure("station join failure");
       return false;
     }
     char b[96];
@@ -412,6 +433,7 @@ bool IwxDevice::sta_associated(uint16_t aid, uint8_t dtim_period) {
   _sta_aid = aid & 0x3fff;
   _sta_dtim = dtim_period ? dtim_period : 1;
   if (use_mld()) {
+    if (late_listener() && !listener_suspend("station association")) return false;
     if (!nic_lock()) return false;
     int err = 0;
     if (_sta.width > 20) {
@@ -426,7 +448,12 @@ bool IwxDevice::sta_associated(uint16_t aid, uint8_t dtim_period) {
       err = mld_sta_link_modify(true, IWX_LINK_CONTEXT_MODIFY_RATES_INFO |
                                           IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS |
                                           (_sta.he ? kLinkModifyHeParams : 0u));
-    if (!err) err = mld_sta_mac_cmd(IWX_FW_CTXT_ACTION_MODIFY, true);
+    if (!err) {
+      err = mld_sta_mac_cmd(IWX_FW_CTXT_ACTION_MODIFY, true);
+      /* If the following STA_CONFIG fails, BE201 must still clear the
+       * association already committed on the MAC before removing the STA. */
+      if (!err && late_listener()) _sta_assoc = true;
+    }
     if (!err) err = mld_sta_cfg_ap(true);
     if (!err && ax203_card()) {
       /* AX203 only (PR #95, measured there): power save for the station: the firmware dozes between the access
@@ -448,13 +475,21 @@ bool IwxDevice::sta_associated(uint16_t aid, uint8_t dtim_period) {
                          std::to_string(e2) + ")"
                     : "station: power save on, the radio is free for AWDL");
     }
-    nic_unlock();
     if (err) {
+      if (late_listener() && err == ETIMEDOUT) {
+        check_health();
+        listener_require_reset();
+      }
+      nic_unlock();
       _log("station: MLD association update refused (" + std::to_string(err) + ")");
       return false;
     }
     _sta_assoc = true;
     _log("station: associated, AID " + std::to_string(_sta_aid));
+    /* The client's link is active: the BE201 listener may now take MAC 0,
+     * link 0, station 2 and its queue. */
+    if (late_listener()) listener_ensure("association");
+    nic_unlock();
     return true;
   }
   if (!nic_lock()) return false;
@@ -534,6 +569,10 @@ bool IwxDevice::sta_pause(bool pause) {
   if (pause == _sta_paused) return true;
   if (!use_mld() || !_sta_assoc || !_sta_link_added || _fw_error) return false;
   if (!nic_lock()) return false;
+  if (!pause && late_listener() && !listener_suspend("station resume")) {
+    nic_unlock();
+    return false;
+  }
   int err = 0;
   if (pause) {
     /* Nothing left queued for the AP on a link that stops (Linux flushes the
@@ -557,6 +596,11 @@ bool IwxDevice::sta_pause(bool pause) {
     }
   }
   nic_unlock();
+  if (!pause && late_listener()) {
+    check_health();
+    if (err == ETIMEDOUT) listener_require_reset();
+    else listener_ensure(err ? "station resume failure" : "station resume");
+  }
   if (err)
     _log(std::string("station: link ") + (pause ? "pause" : "resume") + " refused (" + std::to_string(err) + ")");
   return !err;
@@ -947,6 +991,15 @@ void IwxDevice::sta_leave() {
   if (!_sta_phy_added && !_sta_mac_added && !_sta_binding_added && !_sta_link_added && !_sta_sta_added) return;
   if (use_mld()) {
     if (!_fw_error && nic_lock()) {
+      if (late_listener() && _sta_assoc) {
+        /* Clear the MAC's association before removing its AP station, as in
+         * iwlmld. BE201 FM can assert at STA_REMOVE while MAC 1 is associated. */
+        const int err = mld_sta_mac_cmd(IWX_FW_CTXT_ACTION_MODIFY, false);
+        _log("station: MLD MAC 1 disassociate -> " + std::to_string(err));
+        if (!err) _sta_assoc = false;
+        check_health();
+        if (err) listener_require_reset();
+      }
       /* MLD teardown order (Linux mvm/mld-mac80211.c + mld-sta.c + link.c):
        * session protection, RX BAIDs, TX flush, SCD queue remove, keys,
        * STA remove, link deactivate, link remove, MAC remove, PHY remove. */
@@ -1023,9 +1076,14 @@ void IwxDevice::sta_leave() {
       if (_sta_sta_added && !_fw_error) {
         iwx_remove_sta_cmd rm{};
         rm.sta_id = htole32(IWX_STATION_ID);
-        if (const int e = send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD),
-                                   &rm, sizeof(rm), false, nullptr))
+        const int e = send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD),
+                               &rm, sizeof(rm), late_listener(), nullptr);
+        if (e)
           _log("station: MLD station remove refused (" + std::to_string(e) + ")");
+        if (late_listener()) {
+          check_health();
+          if (e) listener_require_reset();
+        }
       }
       if (_sta_link_active && !_fw_error) {
         if (const int e = mld_sta_link_modify(false, IWX_LINK_CONTEXT_MODIFY_ACTIVE))
@@ -1044,6 +1102,9 @@ void IwxDevice::sta_leave() {
           _log("station: MLD PHY context remove refused (" + std::to_string(e) + ")");
       }
       nic_unlock();
+    } else if (late_listener()) {
+      check_health();
+      listener_require_reset();
     }
     _sta_phy_added = _sta_mac_added = _sta_binding_added = _sta_link_added = _sta_link_active = false;
     _sta_sta_added = _sta_queue_enabled = _sta_agg_queue_enabled = _sta_agg_active = _sta_assoc = _sta_tlc = _sta_session_prot = _sta_mfp = false;
