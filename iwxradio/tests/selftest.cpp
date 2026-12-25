@@ -1377,9 +1377,9 @@ int main(int argc, char **argv) {
         const auto *peer = i == 6 ? b : a;
         const uint64_t now = 1000 + i * 50000;
         const auto weight = bulk_frame_weight(true, 1480);
-        starter.note(peer, now, yield_start_weight(true, true, false, 1480));
+        starter.note(peer, now, false, yield_start_weight(true, true, false, 1480));
         rx.note(peer, now, kBulkBurstFrames, weight);
-        tracker.note(peer, now, true, weight);
+        tracker.note(peer, now, true, false, weight);
         const auto *owner = select_active_xfer_peer(true, true, b, true, now, 0, tracker, now);
         if (i < 12) {
           CHECK(!owner && !starter.count() && !rx.live(now), "interleaved candidates never pool weights");
@@ -1391,6 +1391,32 @@ int main(int argc, char **argv) {
     }
     {
       using namespace be201;
+      const uint8_t peer[6] = {2, 1};
+      for (bool bulk_tx : {false, true}) {
+        PeerYieldStarter starter;
+        ActivePeerTracker tracker;
+        uint64_t now = 100000;
+        auto note = [&](bool tx) {
+          now += 500;
+          starter.note(peer, now, tx, yield_start_weight(true, true, tx, 1480));
+          tracker.note(peer, now, true, tx, bulk_frame_weight(true, 1480));
+        };
+        for (unsigned i = 0; i < 8; ++i) note(true);
+        for (unsigned i = 0; i < 5; ++i) note(false);
+        CHECK(!starter.count(), "/Discover 8 TX + 5 RX cannot start PM yield");
+        CHECK(!tracker.active(now), "/Discover 8 TX + 5 RX cannot claim AWDL");
+        for (unsigned i = bulk_tx ? 8 : 5; i < 11; ++i) note(bulk_tx);
+        CHECK(!starter.count() && !tracker.active(now), "eleven MTUs in one direction stay below threshold");
+        note(bulk_tx);
+        CHECK(starter.count() == 24 && tracker.active(now) && !std::memcmp(tracker.active(now), peer, 6),
+              "the twelfth MTU in either direction immediately qualifies the peer");
+      }
+      ActivePeerTracker legacy;
+      CHECK(!legacy.note(peer, 1000, false, true, 4) && legacy.note(peer, 2000, false, false, 4),
+            "legacy cards still combine TX and RX weights");
+    }
+    {
+      using namespace be201;
       const uint8_t peer[6] = {2, 1}, other[6] = {2, 2};
       PeerYieldStarter starter;
       RxBulkTrack rx;
@@ -1398,9 +1424,9 @@ int main(int argc, char **argv) {
       auto note = [&](uint64_t elapsed_us, size_t len, bool expected) {
         const uint64_t now = 100000 + elapsed_us;  // Timestamp zero means unset.
         const unsigned weight = bulk_frame_weight(true, len);
-        starter.note(peer, now, yield_start_weight(true, true, false, len));
+        starter.note(peer, now, false, yield_start_weight(true, true, false, len));
         rx.note(peer, now, kBulkBurstFrames, weight);
-        tracker.note(peer, now, true, weight);
+        tracker.note(peer, now, true, false, weight);
         const auto *active = tracker.active(now);
         const auto *owner = select_active_xfer_peer(true, true, other, true, now, 0, tracker, now);
         if (!expected) return !starter.count() && !rx.live_for(peer, now) && !active && !owner;
@@ -1515,22 +1541,22 @@ int main(int argc, char **argv) {
       using sta_yield::Action;
       y.tick(100000, 0, 0, true);
       for (unsigned i = 0; i < 6; ++i) {
-        starter.note(a, 100001 + i, yield_start_weight(true, true, false, 1500));
-        starter.note(b, 100001 + i, yield_start_weight(true, true, true, 1500));
+        starter.note(a, 100001 + i, false, yield_start_weight(true, true, false, 1500));
+        starter.note(b, 100001 + i, true, yield_start_weight(true, true, true, 1500));
       }
       CHECK(!starter.count() && y.tick(125000, starter.count(), 12, true) == Action::None,
             "two half bursts cannot pool PM start weight");
-      for (unsigned i = 0; i < 6; ++i) starter.note(a, 125001 + i, 2);
+      for (unsigned i = 0; i < 6; ++i) starter.note(a, 125001 + i, false, 2);
       CHECK(starter.count() == 24 && y.tick(150000, starter.count(), 18, true) == Action::Pause,
             "one peer publishes all twelve MTU frames on the next 25 ms tick");
       y.resumed(175000);
       starter.reset_window(175000);
-      for (unsigned i = 0; i < 6; ++i) starter.note(b, 175001 + i, 2);
+      for (unsigned i = 0; i < 6; ++i) starter.note(b, 175001 + i, true, 2);
       CHECK(starter.count() == 24 && y.tick(325000, starter.count(), 24, true) == Action::None,
             "resume discards previous partial burst");
       starter.reset_window(325000);
       y.reset_history(325000, starter.count(), 24);
-      for (unsigned i = 0; i < 6; ++i) starter.note(b, 325001 + i, 2);
+      for (unsigned i = 0; i < 6; ++i) starter.note(b, 325001 + i, true, 2);
       CHECK(starter.count() == 24 && y.tick(350000, starter.count(), 30, true) == Action::None,
             "identity reset also discards partial weight without rolling back counters");
     }
@@ -1558,13 +1584,13 @@ int main(int argc, char **argv) {
         rx.note(mac, 20 + i);
       }
       CHECK(rx.live_for(a, 25) && !rx.live_for(b, 25), "fifth RX peer evicts least recently used slot");
-      tracker.note(a, 25, true, 24);
-      tracker.note(b, 26, true, 23);
+      tracker.note(a, 25, true, true, 24);
+      tracker.note(b, 26, true, true, 23);
       rx.note(b, 26, 24, 23);
       tracker.reset();
       rx.reset();
       rx.note(b, 27);
-      CHECK(!tracker.active(27) && !tracker.note(b, 27, true, 1) && !rx.live(27),
+      CHECK(!tracker.active(27) && !tracker.note(b, 27, true, true, 1) && !rx.live(27),
             "listener or MAC reset clears ownership, live RX peers and partial bursts");
 
       const auto owner = [&](uint64_t now, uint64_t confirmed) {
@@ -1572,24 +1598,24 @@ int main(int argc, char **argv) {
       };
       bool idle = true;
       for (unsigned i = 1; i <= 100; ++i) {
-        tracker.note(a, i * 1000, true, bulk_frame_weight(true, 60));
+        tracker.note(a, i * 1000, true, true, bulk_frame_weight(true, 60));
         idle &= !owner(i * 1000, 0);
       }
       CHECK(idle, "retained TX BA with queued ACKs never claims the transfer");
-      for (unsigned i = 1; i <= 12; ++i) tracker.note(b, 100000 + i, true, mtu);
+      for (unsigned i = 1; i <= 12; ++i) tracker.note(b, 100000 + i, true, true, mtu);
       bool isolated = true;
       for (uint64_t t = 200000; t <= 4200000; t += 1000000) {
-        isolated &= !tracker.note(a, t, true, bulk_frame_weight(true, 1200));
+        isolated &= !tracker.note(a, t, true, true, bulk_frame_weight(true, 1200));
         const auto *peer = owner(t, 0);
         isolated &= t < 1900012 ? (peer && !std::memcmp(peer, b, 6)) : !peer;
       }
       CHECK(isolated, "one large frame per second cannot take ownership from B or idle");
       uint64_t confirmed = 0;
       for (unsigned i = 1; i <= 12; ++i)
-        if (tracker.note(a, 6000000 + i, true, mtu)) confirmed = 6000000 + i;
+        if (tracker.note(a, 6000000 + i, true, true, mtu)) confirmed = 6000000 + i;
       CHECK(confirmed == 6000012 && owner(confirmed, confirmed) == a &&
             !owner(confirmed + kPeerHoldUS, confirmed), "confirmed full-MTU TX burst owns BA until hold expires");
-      CHECK(!tracker.active(10) && !tracker.note(a, 10, true, mtu) && !tracker.active(confirmed) &&
+      CHECK(!tracker.active(10) && !tracker.note(a, 10, true, true, mtu) && !tracker.active(confirmed) &&
             !owner(10, confirmed), "clock rollback invalidates TX ownership and burst history");
       CHECK(select_active_xfer_peer(false, true, a, true, 0, 0, tracker, 100) == a &&
             select_active_xfer_peer(false, true, a, false, 90, 0, tracker, 100) == a &&

@@ -601,9 +601,9 @@ int main(int argc, char **argv) {
     bool have_rx_ba_peer = false;
     awdl::BaRxOwner ba_owner;
     uint64_t ba_kept_out = 0;
-    /* BE201 TX requires weight 24 from one peer in 1 s. Frames >= 1000 B
-     * count once, >= 1350 B twice (12 full-MTU frames). Keep the confirmed
-     * peer while it remains active within the 1.8 s hold. */
+    /* BE201 requires weight 24 from one peer in one direction (TX or RX)
+     * within 1 s. Frames >= 1000 B count once, >= 1350 B twice (12 full-MTU
+     * frames). Keep the confirmed peer active for the 1.8 s hold. */
     bool be201_tx = false;
     be201::ActivePeerTracker active_peers;
     be201::RxBulkTrack rx_bulk;
@@ -965,7 +965,7 @@ int main(int argc, char **argv) {
           const uint64_t t_rx = now_us();
           if (be201_card) {
             if (f.len >= 16)
-              be201_yield_starter.note(f.data + 10, t_rx, be201::yield_start_weight(true, pm_yield, false, f.len));
+              be201_yield_starter.note(f.data + 10, t_rx, false, be201::yield_start_weight(true, pm_yield, false, f.len));
           } else {
             awdl_start_data += be201::yield_start_weight(false, pm_yield, false, f.len);
           }
@@ -974,7 +974,7 @@ int main(int argc, char **argv) {
           plan.last_data_us = t_rx;
           if (const unsigned w = be201::bulk_frame_weight(be201_tx, f.len)) {
             rx_bulk.note(f.data + 10, t_rx, be201::bulk_burst_threshold(be201_tx), w);
-            active_peers.note(f.data + 10, t_rx, be201_tx, w);
+            active_peers.note(f.data + 10, t_rx, be201_tx, false, w);
           }
           if ((!bz_card || be201_tx) && f.len >= 16) {
             if constexpr (std::is_same_v<Dev, IwxDevice>) {
@@ -1568,7 +1568,7 @@ int main(int argc, char **argv) {
           const bool data = (frame[0] & 0x0c) == 0x08;
           if (data && unicast) {
             if (be201_card)
-              be201_yield_starter.note(frame + 4, now_us(), be201::yield_start_weight(true, pm_yield, true, len));
+              be201_yield_starter.note(frame + 4, now_us(), true, be201::yield_start_weight(true, pm_yield, true, len));
             else
               awdl_start_data += be201::yield_start_weight(false, pm_yield, true, len);
             awdl_keepalive_data += be201::yield_keepalive_weight(be201_card, pm_yield, true, len);
@@ -1643,7 +1643,7 @@ int main(int argc, char **argv) {
                 agg.wait.emplace_back(frame, frame + len);
                 if (data) {
                   if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) {
-                    if (active_peers.note(frame + 4, t_agg, be201_tx, w)) agg.confirmed_bulk_us = t_agg;
+                    if (active_peers.note(frame + 4, t_agg, be201_tx, true, w)) agg.confirmed_bulk_us = t_agg;
                   }
                 }
               }
@@ -1653,7 +1653,7 @@ int main(int argc, char **argv) {
               uq.push_back({std::vector<uint8_t>(frame, frame + len), rate, data, {}, t_q});
               if (data) {
                 if (const unsigned w = be201::bulk_frame_weight(be201_tx, len))
-                  active_peers.note(frame + 4, t_q, be201_tx, w);
+                  active_peers.note(frame + 4, t_q, be201_tx, true, w);
               }
             }
           } else if (bz_card) {
