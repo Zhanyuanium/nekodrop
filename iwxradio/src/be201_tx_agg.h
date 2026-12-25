@@ -133,13 +133,56 @@ Entry &peer_slot(Entry (&entries)[N], const uint8_t peer[6]) {
   return *oldest;
 }
 
+// The newest 32 positive weights suffice for every burst threshold (at most 24).
+struct SlidingWeightWindow {
+  static constexpr unsigned kCapacity = 32u;
+  uint64_t ts[kCapacity]{};
+  uint8_t w[kCapacity]{};
+  uint64_t last_ts = 0;
+  unsigned head = 0, count = 0, total = 0;
+
+  void reset() { head = count = total = 0; last_ts = 0; }
+
+  void prune(uint64_t now, uint64_t window_us, uint64_t floor_us = 0) {
+    if (count && now < last_ts) { reset(); return; }
+    while (count) {
+      const uint64_t t = ts[head];
+      if ((floor_us && t < floor_us) || now - t >= window_us) {
+        total -= w[head];
+        head = (head + 1u) % kCapacity;
+        --count;
+      } else {
+        break;
+      }
+    }
+  }
+
+  unsigned add(uint64_t now, unsigned weight, uint64_t window_us, uint64_t floor_us = 0) {
+    if (!weight) return total;
+    prune(now, window_us, floor_us);
+    if (floor_us && now < floor_us) return total;
+    if (count == kCapacity) {
+      total -= w[head];
+      head = (head + 1u) % kCapacity;
+      --count;
+    }
+    const unsigned tail = (head + count) % kCapacity;
+    ts[tail] = now;
+    w[tail] = static_cast<uint8_t>(weight > 255u ? 255u : weight);
+    total += w[tail];
+    ++count;
+    last_ts = now;
+    return total;
+  }
+};
+
 // Publish a peer's entire qualifying burst on the first tick that can pause.
 class PeerYieldStarter {
   struct Entry {
     bool used = false;
     uint8_t mac[6]{};
-    uint64_t window_us = 0, last_us = 0;
-    unsigned weight = 0;
+    uint64_t last_us = 0;
+    SlidingWeightWindow win;
   } entries[4]{};
   uint64_t floor_us = 0, total_start = 0;
 
@@ -147,23 +190,17 @@ public:
   void reset() { *this = {}; }
   void reset_window(uint64_t now) {
     floor_us = now;
-    for (auto &e : entries) {
-      e.window_us = 0;
-      e.weight = 0;
-    }
+    for (auto &e : entries) e.win.reset();
   }
   uint64_t note(const uint8_t peer[6], uint64_t now, unsigned w,
                 uint64_t window_us = 1000000, unsigned threshold = kBulkBurstFrames) {
     if (!w) return total_start;
     auto &e = peer_slot(entries, peer);
-    if (e.window_us < floor_us || !within_us(now, e.window_us, window_us)) {
-      e.window_us = now;
-      e.weight = 0;
-    }
-    const unsigned prev = e.weight;
-    e.weight += w;
+    e.win.prune(now, window_us, floor_us);
+    const unsigned prev = e.win.total;
+    const unsigned cur = e.win.add(now, w, window_us, floor_us);
     e.last_us = now;
-    if (e.weight >= threshold) total_start += prev < threshold ? e.weight : w;
+    if (cur >= threshold) total_start += prev < threshold ? cur : w;
     return total_start;
   }
   uint64_t count() const { return total_start; }
@@ -174,9 +211,9 @@ class RxBulkTrack {
   struct Entry {
     bool used = false;
     uint8_t mac[6]{};
-    uint64_t last_us = 0, window_us = 0, live_us = 0, warmup_start_us = 0;
+    uint64_t last_us = 0, live_us = 0, warmup_start_us = 0;
     uint32_t warmup_ba_gen = 0;
-    unsigned frames = 0;
+    SlidingWeightWindow win;
 
     void clear_warmup() {
       warmup_start_us = 0;
@@ -196,7 +233,7 @@ public:
     if (!weight) return;
     auto &e = peer_slot(entries, peer);
     if (now < e.last_us) {
-      e.window_us = e.live_us = 0;
+      e.live_us = 0;
       e.clear_warmup();
     }
     e.last_us = now;
@@ -204,12 +241,10 @@ public:
       e.live_us = now;
       return;
     }
-    if (!within_us(now, e.window_us, 1000000)) {
-      e.window_us = now;
-      e.frames = 0;
+    if (e.win.add(now, weight, 1000000ull) >= threshold) {
+      e.live_us = now;
+      e.win.reset();
     }
-    e.frames += weight;
-    if (e.frames >= threshold) e.live_us = now;
   }
 
   template<class HasBa>
@@ -247,8 +282,8 @@ struct ActivePeerTracker {
   struct BurstEntry {
     bool used = false;
     uint8_t mac[6]{};
-    uint64_t window_us = 0, last_us = 0;
-    unsigned frames = 0;
+    uint64_t last_us = 0;
+    SlidingWeightWindow win;
   } bursts[4]{};
   uint8_t active_peer[6]{};
   uint64_t active_us = 0;
@@ -265,16 +300,13 @@ struct ActivePeerTracker {
       active_us = now;
       return true;
     }
-    auto &e = peer_slot(bursts, peer);
-    if (now < e.last_us || !within_us(now, e.window_us, be201_tx ? 1000000 : 500000)) {
-      e.window_us = now;
-      e.frames = 0;
-    }
-    e.last_us = now;
-    e.frames += weight;
-    if (e.frames < bulk_burst_threshold(be201_tx) || active(now)) return false;
+    auto &b = peer_slot(bursts, peer);
+    b.last_us = now;
+    const uint64_t window_us = be201_tx ? 1000000ull : 500000ull;
+    if (b.win.add(now, weight, window_us) < bulk_burst_threshold(be201_tx) || active(now)) return false;
     std::memcpy(active_peer, peer, 6);
     active_us = now;
+    b.win.reset();
     return true;
   }
 };
