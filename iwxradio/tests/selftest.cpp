@@ -2938,6 +2938,34 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
   };
   recycle(99, 100, 101, 102);
   recycle(4094, 4095, 0, 1);
+
+  // STA reuses BAID 3 after a failed REMOVE with no RX before the ADD reply.
+  delivered.clear();
+  dev->open_rx_reorder(3, 99, 64, RxReorder::kStaTimeoutUs);
+  dev->_sta_sta_added = true;
+  dev->_sta_ba_tids = 1;
+  dev->_sta_baid[0] = 3;
+  const auto held = dev->_reorder.stats().held;
+  receive(100, 99);
+  dev->_fw_error = true;
+  dev->_nic_locks = 1; // Fail REMOVE without hardware access.
+  CHECK(!dev->sta_remove_rx_ba(0) && delivered.empty() && dev->_deferred_rx.empty() &&
+        dev->_reorder.stats().held == held + 1 && dev->_reorder.is_open(3),
+        "failed STA REMOVE leaves SN 100 buffered behind missing SN 99");
+  dev->_fw_error = false;
+  dev->_nic_locks = 0;
+  dev->_cmd_depth = 1;
+  dev->_last_cmd_rx_seq = dev->_deferred_rx_seq;
+  receive(101, 102); // Same poll, after the ADD reply.
+  dev->_cmd_depth = 0;
+  const auto &pending = dev->_deferred_rx;
+  CHECK(pending.size() == 1 && pending.front().raw && pending.front().seq > dev->_last_cmd_rx_seq,
+        "only new-session SN 101 is deferred at STA ADD commit");
+  dev->sta_commit_rx_ba(0, 3, 101, 64, true, 3);
+  dev->deliver_deferred();
+  CHECK(delivered == std::vector<uint16_t>({100, 101}) &&
+        dev->_reorder.session_state(3, head, window) && head == 102,
+        "STA flush delivers buffered SN 100 before post-ADD SN 101 and advances to 102");
 }
 
 void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {

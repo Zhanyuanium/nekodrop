@@ -2195,7 +2195,12 @@ bool IwxDevice::close_rx_reorder(uint32_t baid, uint16_t *final_ssn, uint16_t *f
     _flush_sink = &flushed;
     for (size_t i = 0; i < _deferred_rx.size(); ++i) {
       auto &d = _deferred_rx[i];
-      if (d.cancelled || d.seq > max_seq) continue;
+      if (d.seq > max_seq) {
+        // Buffered old frames precede post-ADD RX even without any REMOVE-time RX.
+        if (insert_pos == _deferred_rx.size()) insert_pos = i;
+        continue;
+      }
+      if (d.cancelled) continue;
       if (d.release && d.release_baid == baid) {
         insert_pos = std::min(insert_pos, i);
         _reorder.release(baid, d.release_nssn);
@@ -2227,7 +2232,7 @@ bool IwxDevice::close_rx_reorder(uint32_t baid, uint16_t *final_ssn, uint16_t *f
       if (_on_rx) _on_rx(d.meta);
     }
   } else {
-    for (auto &d : flushed) d.seq = ++_deferred_rx_seq;
+    // Already reordered frames keep seq = 0 across later command boundaries.
     _deferred_rx.insert(_deferred_rx.begin() + insert_pos, std::make_move_iterator(flushed.begin()),
                         std::make_move_iterator(flushed.end()));
   }
