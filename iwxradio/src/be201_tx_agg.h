@@ -19,6 +19,7 @@ constexpr uint32_t station_timeout_us(bool be201_card) {
 // Discovery TLS bursts must not take the firmware quota from the AP.
 constexpr unsigned kBulkBurstFrames = 24u;
 constexpr size_t kBulkMinFrameBytes = 1000u;
+constexpr size_t kFullBulkFrameBytes = 1350u;
 constexpr uint64_t kYieldStartFrames = 24;
 constexpr size_t kYieldMinFrameBytes = 300;
 constexpr uint64_t kYieldTickUS = 25000;
@@ -60,6 +61,13 @@ constexpr bool mute_awdl_during_visit(bool be201_tx, bool ap_busy) {
 constexpr bool counts_for_bulk(bool be201_tx, size_t len) {
   return len >= (be201_tx ? kBulkMinFrameBytes : 300u);
 }
+// Full-MTU upload/download segments (>= 1350 B) carry weight 2 so a 12-frame
+// initial TCP window claims AWDL priority immediately (~5-15 ms), while smaller
+// TLS/discovery bursts still need 24 frames >= 1000 B.
+constexpr unsigned bulk_frame_weight(bool be201_tx, size_t len) {
+  if (!be201_tx) return len >= 300u ? 1u : 0u;
+  return len >= kFullBulkFrameBytes ? 2u : len >= kBulkMinFrameBytes ? 1u : 0u;
+}
 constexpr unsigned bulk_burst_threshold(bool be201_tx) {
   return be201_tx ? kBulkBurstFrames : 8u;
 }
@@ -69,10 +77,11 @@ constexpr uint64_t yield_frame_weight(bool be201_card, bool pm_yield, bool pause
   return len >= kYieldMinFrameBytes ? 1 : 0;
 }
 
-// Require bulk-sized frames to start a pause. During a transfer only
-// data-sized frames (>= 300 B) prolong liveness; tiny ACKs/control frames do not.
+// Require bulk-sized frames to start a pause (full-MTU segments count double so
+// inbound RX climbs onto AWDL before the peer's initial A-MPDU probe times out).
+// During a transfer only data-sized frames (>= 300 B) prolong liveness.
 constexpr uint64_t yield_count(bool be201_card, bool pm_yield, bool paused, bool tx, size_t len) {
-  if (be201_card && !paused && len < kBulkMinFrameBytes) return 0;
+  if (be201_card && !paused) return bulk_frame_weight(true, len);
   return yield_frame_weight(be201_card, pm_yield, paused, tx, len);
 }
 constexpr bool defer_yield_for_interactive(bool be201_tx, bool ap_busy, bool ba_grace) {
@@ -89,13 +98,15 @@ struct RxBulkTrack {
   uint64_t window_us = 0, live_us = 0;
   unsigned frames = 0;
 
-  void note(uint64_t now, unsigned threshold = kBulkBurstFrames) {
+  void note(uint64_t now, unsigned threshold = kBulkBurstFrames, unsigned weight = 1u) {
+    if (!weight) return;
     if (peer_live(live_us, now)) { live_us = now; return; }
     if (!window_us || now < window_us || now - window_us >= 1000000ull) {
       window_us = now;
       frames = 0;
     }
-    if (++frames >= threshold) live_us = now;
+    frames += weight;
+    if (frames >= threshold) live_us = now;
   }
 
   bool live(uint64_t now) const { return peer_live(live_us, now); }
@@ -172,17 +183,27 @@ private:
 // Keep in-flight slots until their status arrives. Recipient teardown never
 // sets ends_ba, which would gate a new TX ADDBA.
 template<class Queue>
-void queue_rx_ba(Queue &uq, const uint8_t *frame, size_t len, uint8_t tid) {
+void cancel_rx_ba(Queue &uq, const uint8_t peer[6], uint8_t tid) {
   for (auto &old : uq) {
-    if (old.rx_ba_tid == tid && !std::memcmp(old.frame.data() + 4, frame + 4, 6)) {
+    if (old.rx_ba_tid == tid && old.frame.size() >= 10 && !std::memcmp(old.frame.data() + 4, peer, 6)) {
       old.superseded = true;
       if (old.tx.slot < 0) old.tx.abandon = true;
     }
   }
+}
+
+template<class Queue>
+void queue_rx_ba(Queue &uq, const uint8_t *frame, size_t len, uint8_t tid) {
+  cancel_rx_ba(uq, frame + 4, tid);
   typename Queue::value_type next{};
   next.frame.assign(frame, frame + len);
   next.rx_ba_tid = tid;
   uq.push_front(std::move(next));
+}
+
+constexpr bool rx_ba_params_match(uint8_t old_token, uint16_t old_ssn, uint16_t old_window,
+                                  uint8_t token, uint16_t ssn, uint16_t window) {
+  return old_token == token && old_ssn == ssn && old_window == window;
 }
 
 constexpr bool eligible(bool fm, bool aggregate, unsigned device, std::string_view firmware,

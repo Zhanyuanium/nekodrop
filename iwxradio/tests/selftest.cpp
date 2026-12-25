@@ -1260,12 +1260,39 @@ int main(int argc, char **argv) {
       CHECK(rx_bulk.live(125000 + be201::kPeerHoldUS) &&
             !rx_bulk.live(125000 + 2 * be201::kPeerHoldUS),
             "RX bulk liveness renews while active and expires after idle hold");
+      be201::RxBulkTrack full_mtu_rx;
+      for (unsigned i = 0; i < 11; ++i)
+        full_mtu_rx.note(100000 + i * 500, be201::kBulkBurstFrames, be201::bulk_frame_weight(true, 1480));
+      CHECK(!full_mtu_rx.live(106000), "11 full-MTU RX frames stay just below bulk activation");
+      full_mtu_rx.note(106000, be201::kBulkBurstFrames, be201::bulk_frame_weight(true, 1480));
+      CHECK(full_mtu_rx.live(106000), "12 full-MTU RX frames activate RX BA warmup immediately");
+      CHECK(be201::rx_ba_params_match(7, 100, 64, 7, 100, 64) &&
+            !be201::rx_ba_params_match(7, 100, 64, 8, 100, 64) &&
+            !be201::rx_ba_params_match(7, 100, 64, 7, 101, 64) &&
+            !be201::rx_ba_params_match(7, 100, 64, 7, 100, 32),
+            "RX BA reuse checks token, initial SSN and window");
+      struct FakeQItem {
+        std::vector<uint8_t> frame;
+        struct { int slot = -1; bool abandon = false; } tx;
+        int rx_ba_tid = -1;
+        bool superseded = false;
+      };
+      std::deque<FakeQItem> fq;
+      uint8_t fake_resp[12]{};
+      fake_resp[4] = 0x2e; fake_resp[5] = 0xbf;
+      be201::queue_rx_ba(fq, fake_resp, sizeof(fake_resp), 0);
+      be201::cancel_rx_ba(fq, fake_resp + 4, 0);
+      CHECK(fq.size() == 1 && fq[0].superseded && fq[0].tx.abandon,
+            "peer DELBA cancels queued RX ADDBA acceptance for the same peer and TID");
     }
     {
       using sta_yield::Action;
       CHECK(!be201::counts_for_bulk(true, 999) && be201::counts_for_bulk(true, 1000) &&
+            be201::bulk_frame_weight(true, 999) == 0 && be201::bulk_frame_weight(true, 1000) == 1 &&
+            be201::bulk_frame_weight(true, 1349) == 1 && be201::bulk_frame_weight(true, 1350) == 2 &&
             be201::bulk_burst_threshold(true) == 24 && be201::kYieldStartFrames == 24 &&
             !be201::counts_for_bulk(false, 299) && be201::counts_for_bulk(false, 300) &&
+            be201::bulk_frame_weight(false, 300) == 1 &&
             be201::bulk_burst_threshold(false) == 8, "bulk thresholds isolate BE201 TX aggregation");
       CHECK(be201::yield_count(false, true, false, true, 60) == 4 &&
             be201::yield_count(false, true, true, false, 60) == 1 &&

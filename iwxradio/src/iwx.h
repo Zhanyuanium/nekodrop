@@ -644,6 +644,8 @@ private:
     uint8_t addr[6] = {};
     uint8_t valid = 0; /* TIDs with a BAID */
     uint8_t token[8] = {};
+    uint16_t ssn[8] = {};
+    uint16_t window[8] = {};
     uint32_t baid[8] = {};
     uint64_t last_us = 0;
     bool tx_agg = false; /* the station carries the transmit A-MPDU limits */
