@@ -434,6 +434,8 @@ private:
   int mld_sta_cfg_ap(bool assoc);
   int sta_he_context(); /* STA_HE_CTXT_CMD (pre-Bz firmware), experimental Wi-Fi 6 */
   int mld_sta_remove_baid(unsigned tid);
+  void sta_commit_rx_ba(unsigned tid, unsigned baid, uint16_t ssn, uint16_t window,
+                        bool had_old, uint8_t old_baid);
   iwx_listener::StationMulticast _sta_multicast;
   int mld_sec_key_remove(uint32_t key_id, uint32_t key_flags, bool fatal_on_err = false);
   int disable_queue(uint8_t sta_id, uint8_t tid);
@@ -515,6 +517,7 @@ private:
   std::deque<DeferredRx> _deferred_rx;
   bool _delivering_deferred = false;
   unsigned _cmd_depth = 0;
+  unsigned _rx_batch_depth = 0;
   void handle_frame_release(uint8_t baid, uint16_t nssn);
   void deliver_deferred();
   RxReorder _reorder;

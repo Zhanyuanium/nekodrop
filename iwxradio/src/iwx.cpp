@@ -1463,6 +1463,7 @@ bool IwxDevice::stop() {
   _reorder.clear();
   _deferred_rx.clear();
   _delivering_deferred = false;
+  _rx_batch_depth = 0;
   return clean;
 }
 
@@ -1839,10 +1840,8 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx) {
         _log("Bz: RX DELBA queue full, notice dropped");
       if (!err) {
         close_rx_reorder(p.baid[t]);
-        if (late_listener()) {
-          be201::close_rx_ba_tid(p, t);
-          bz_recount_ba_tids();
-        }
+        be201::close_rx_ba_tid(p, t);
+        if (late_listener()) bz_recount_ba_tids();
       }
       if (late_listener() && !listener_step_ok("peer RX_BAID_ALLOCATION REMOVE", err)) return false;
     }
@@ -1851,6 +1850,9 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx) {
   const int err = send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD),
                            &rm, sizeof(rm), late_listener(), nullptr);
   if (!late_listener() || !err) {
+    // Discarding the station also retires TIDs whose BAID REMOVE failed.
+    for (unsigned t = 0; t < 8; ++t)
+      if ((p.valid >> t) & 1) close_rx_reorder(p.baid[t]);
     p = BzPeer{};
     if (_agg_slot == static_cast<int>(slot)) _agg_slot = -1;
     bz_recount_ba_tids();
@@ -4354,7 +4356,7 @@ int IwxDevice::transmit_on(TxRing &ring, const uint8_t *frame, size_t len, const
 /* ------------------------------------------------------------------ receive */
 
 void IwxDevice::handle_frame_release(uint8_t baid, uint16_t nssn) {
-  if (be201::should_defer_rx(_cmd_depth, false, !_deferred_rx.empty())) {
+  if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, false, !_deferred_rx.empty())) {
     if (_deferred_rx.size() < 1024)
       _deferred_rx.push_back({.release = true, .release_baid = baid, .release_nssn = nssn});
     return;
@@ -4365,7 +4367,7 @@ void IwxDevice::handle_frame_release(uint8_t baid, uint16_t nssn) {
 void IwxDevice::deliver_deferred() {
   if (_delivering_deferred) return;
   _delivering_deferred = true;
-  while (_cmd_depth == 0 && !_deferred_rx.empty()) {
+  while (_cmd_depth == 0 && _rx_batch_depth == 0 && !_deferred_rx.empty()) {
     DeferredRx d = std::move(_deferred_rx.front());
     _deferred_rx.pop_front();
     if (d.cancelled) continue;
@@ -4450,19 +4452,28 @@ void IwxDevice::handle_rb(unsigned index) {
    * slot `index` holds buffer `index`, as itlwm's iwx_notif_intr assumes. */
   const uint8_t *buf = _rx_bufs[index].va;
   const size_t minsz = sizeof(uint32_t) + sizeof(iwx_cmd_header);
-  size_t offset = 0;
-  while (offset + minsz < _rx_buf_bytes) {
+  const auto packet_len = [&](size_t offset) -> size_t {
+    if (offset + minsz >= _rx_buf_bytes) return 0;
     const auto *pkt = reinterpret_cast<const iwx_rx_packet *>(buf + offset);
     const int qid = pkt->hdr.qid & ~0x80;
     if ((qid == 0 && pkt->hdr.idx == 0 && pkt->hdr.cmd == 0 && pkt->hdr.group_id == 0) ||
         pkt->len_n_flags == htole32(IWX_FH_RSCSR_FRAME_INVALID))
-      break;
+      return 0;
     const size_t len = sizeof(pkt->len_n_flags) + iwx_rx_packet_len(pkt);
-    if (len < minsz || len > _rx_buf_bytes - offset) break;
+    return len >= minsz && len <= _rx_buf_bytes - offset ? len : 0;
+  };
+  size_t offset = 0;
+  size_t len = packet_len(0);
+  // A callback can poll the next buffer. Queue this entire batch ahead of it.
+  const bool batch = !gen3() && len && packet_len(roundup(len, IWX_FH_RSCSR_FRAME_ALIGN));
+  if (batch) ++_rx_batch_depth;
+  while (len) {
     handle_packet(buf + offset, len);
     offset += roundup(len, IWX_FH_RSCSR_FRAME_ALIGN);
     if (gen3()) break; /* one packet per buffer on the AX210 family (iwx_rx_pkt) */
+    len = packet_len(offset);
   }
+  if (batch) --_rx_batch_depth;
   /* Clear only the consumed portion + next header so a stale buffer never
    * parses twice without zeroing unused tail bytes on every 8 KiB slot. */
   const size_t clear_bytes = std::min<size_t>(offset + minsz + IWX_FH_RSCSR_FRAME_ALIGN, _rx_buf_bytes);
@@ -4710,7 +4721,7 @@ void IwxDevice::handle_mpdu(const uint8_t *payload, size_t len, bool rada) {
     _log(b);
   }
   // A new hardware MPDU always follows pending frames, even in a nested poll.
-  if (be201::should_defer_rx(_cmd_depth, false, !_deferred_rx.empty())) {
+  if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, false, !_deferred_rx.empty())) {
     if (_deferred_rx.size() < 1024)
       _deferred_rx.push_back(
           {std::vector<uint8_t>(frame, frame + mpdu_len), f, true, reorder_data, amsdu, last});
@@ -4724,7 +4735,7 @@ void IwxDevice::rx_in(const RxFrame &f, uint32_t reorder_data, bool amsdu, bool 
 }
 
 void IwxDevice::emit_rx(const RxFrame &f) {
-  if (be201::should_defer_rx(_cmd_depth, _delivering_deferred, !_deferred_rx.empty())) {
+  if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, _delivering_deferred, !_deferred_rx.empty())) {
     if (_deferred_rx.size() < 1024)
       _deferred_rx.push_back({std::vector<uint8_t>(f.data, f.data + f.len), f});
     return;
