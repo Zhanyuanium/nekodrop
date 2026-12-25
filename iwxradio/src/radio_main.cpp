@@ -594,12 +594,13 @@ int main(int argc, char **argv) {
     const auto milestone = [&](const char *what, const std::string &detail) {
       log_line(radio::format_discovery_milestone(what, GetTickCount64() - listen_ms, detail));
     };
-    std::deque<awdl::AddbaRequest> addba_pending;
-    struct Delba {
-      uint8_t peer[6];
-      uint8_t tid;
+    struct BaRxEvent {
+      bool is_delba = false;
+      awdl::AddbaRequest addba{};
+      uint8_t delba_peer[6] = {};
+      uint8_t delba_tid = 0;
     };
-    std::deque<Delba> delba_pending;
+    std::deque<BaRxEvent> ba_rx_events;
     uint64_t last_rx_ucast_us = 0, rx_ba_open_us = 0;
     uint8_t rx_ba_peer[6] = {};
     bool have_rx_ba_peer = false;
@@ -616,7 +617,8 @@ int main(int argc, char **argv) {
     uint8_t burst_peer[6] = {};
     uint64_t burst_window_us = 0;
     unsigned burst_frames = 0;
-    const auto note_bulk_peer = [&](const uint8_t peer[6], uint64_t t_now) {
+    const auto note_bulk_peer = [&](const uint8_t peer[6], uint64_t t_now, unsigned weight = 1u) {
+      if (!weight) return;
       // Once the BE201 transfer expires, require a fresh burst before
       // taking the low-latency quota back from the station (#695).
       if (be201_tx && !be201::peer_live(active_awdl_peer_us, t_now)) active_awdl_peer_us = 0;
@@ -630,9 +632,9 @@ int main(int argc, char **argv) {
           std::memcmp(burst_peer, peer, 6) != 0) {
         std::memcpy(burst_peer, peer, 6);
         burst_window_us = t_now;
-        burst_frames = 1;
+        burst_frames = weight;
       } else {
-        ++burst_frames;
+        burst_frames += weight;
       }
       if (burst_frames >= be201::bulk_burst_threshold(be201_tx)) {
         const bool old_active = be201::peer_live(active_awdl_peer_us, t_now);
@@ -1002,9 +1004,9 @@ int main(int argc, char **argv) {
           awdl_unicast_data += be201::yield_count(be201_card, pm_yield, yield.paused, false, f.len);
           const uint64_t t_rx = now_us();
           plan.last_data_us = t_rx;
-          if (be201::counts_for_bulk(be201_tx, f.len)) {
-            rx_bulk.note(t_rx, be201::bulk_burst_threshold(be201_tx));
-            note_bulk_peer(f.data + 10, t_rx);
+          if (const unsigned w = be201::bulk_frame_weight(be201_tx, f.len)) {
+            rx_bulk.note(t_rx, be201::bulk_burst_threshold(be201_tx), w);
+            note_bulk_peer(f.data + 10, t_rx, w);
           }
           if ((!bz_card || be201_tx) && f.len >= 16) {
             if constexpr (std::is_same_v<Dev, IwxDevice>) {
@@ -1031,13 +1033,20 @@ int main(int argc, char **argv) {
           log_line(b);
         }
         if (awdl::parse_addba_request(f.data, f.len, dev_address, &req)) {
-          if (addba_pending.size() < 16) addba_pending.push_back(req);
+          if (ba_rx_events.size() < 32) {
+            BaRxEvent ev{};
+            ev.addba = req;
+            ba_rx_events.push_back(ev);
+          }
         } else if (awdl::parse_delba(f.data, f.len, dev_address, &sender, &tid)) {
           if (sender) {
-            Delba d{};
-            std::memcpy(d.peer, f.data + 10, 6);
-            d.tid = tid;
-            if (delba_pending.size() < 16) delba_pending.push_back(d);
+            if (ba_rx_events.size() < 32) {
+              BaRxEvent ev{};
+              ev.is_delba = true;
+              std::memcpy(ev.delba_peer, f.data + 10, 6);
+              ev.delba_tid = tid;
+              ba_rx_events.push_back(ev);
+            }
           }
           else if (agg.on && tid == 0 && std::memcmp(f.data + 10, agg.peer, 6) == 0) agg.delba = true;
         } else if (agg.on && agg.step == Agg::Asking && awdl::parse_addba_answer(f.data, f.len, dev_address, &ans) &&
@@ -1276,7 +1285,10 @@ int main(int argc, char **argv) {
        * or while asking for Block Ack (otherwise ADDBA requests and single-frame
        * traffic stall behind gate holds, #4), and never gate management frames. */
       bool gate_closed = false;
-      if (agg.on && agg.step == Agg::Agreed && agg.have_sched_peer && agg.sched.known() && agg.sched.fresh(now)) {
+      const bool agg_tx_active = !be201_tx || agg.bulk.bulk || !agg.wait.empty() || agg_queued() > 0 ||
+                                 (agg.last_bulk_us && now >= agg.last_bulk_us && now - agg.last_bulk_us < 500000);
+      if (agg.on && agg.step == Agg::Agreed && agg_tx_active && agg.have_sched_peer && agg.sched.known() &&
+          agg.sched.fresh(now)) {
         const bool dozing = agg.sched.presentEntries() <= awdl_sched::kPeerDozeMaxEntries &&
                             (!agg.sched_rx_us || now - agg.sched_rx_us > 100000);
         const auto gate = agg.sched.sendGate(now, dozing, 4000);
@@ -1509,8 +1521,7 @@ int main(int argc, char **argv) {
           mcastq.clear();
           inflight = 0;
           uq_dropped += dropped;
-          addba_pending.clear();
-          delba_pending.clear();
+          ba_rx_events.clear();
           log_line("station: AWDL listener down: " + std::to_string(dropped) + " frames dropped");
         }
         if (ready_now && (!listener_ready || replaced))
@@ -1620,13 +1631,17 @@ int main(int argc, char **argv) {
                 const uint64_t t_agg = now_us();
                 if (len >= 1200) agg.last_bulk_us = t_agg;
                 agg.wait.emplace_back(frame, frame + len);
-                if (data && be201::counts_for_bulk(be201_tx, len)) note_bulk_peer(frame + 4, t_agg);
+                if (data) {
+                  if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) note_bulk_peer(frame + 4, t_agg, w);
+                }
               }
             } else if (uq.size() >= kQueueLimit) uq_dropped++;
             else {
               const uint64_t t_q = now_us();
               uq.push_back({std::vector<uint8_t>(frame, frame + len), rate, data, {}, t_q});
-              if (data && be201::counts_for_bulk(be201_tx, len)) note_bulk_peer(frame + 4, t_q);
+              if (data) {
+                if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) note_bulk_peer(frame + 4, t_q, w);
+              }
             }
           } else if (bz_card) {
             /* Bz: a broadcast is heard by whoever is listening, right after a
@@ -1700,8 +1715,7 @@ int main(int argc, char **argv) {
               rx_ba_open_us = 0;
               last_rx_ucast_us = 0;
               have_rx_ba_peer = false;
-              addba_pending.clear();
-              delba_pending.clear();
+              ba_rx_events.clear();
               ba_owner = awdl::BaRxOwner{};
             }
           }
@@ -1753,13 +1767,21 @@ int main(int argc, char **argv) {
       /* Block Ack: open the firmware session, then answer from our queue. The
        * peer repeats its request until it hears an answer. */
       if (!listener_ready) {
-        addba_pending.clear();
-        delba_pending.clear();
+        ba_rx_events.clear();
       }
       if constexpr (caps.supports_rx_ba) {
-        while (!addba_pending.empty()) {
-          const awdl::AddbaRequest r = addba_pending.front();
-          addba_pending.pop_front();
+        while (!ba_rx_events.empty()) {
+          const BaRxEvent ev = ba_rx_events.front();
+          ba_rx_events.pop_front();
+          if (ev.is_delba) {
+            if (bz_card) be201::cancel_rx_ba(uq, ev.delba_peer, ev.delba_tid);
+            if constexpr (std::is_same_v<Dev, IwxDevice>)
+              dev.remove_rx_ba(ev.delba_tid, ev.delba_peer);
+            else
+              dev.remove_rx_ba(ev.delba_tid);
+            continue;
+          }
+          const awdl::AddbaRequest &r = ev.addba;
           if (!r.immediate) continue;
           /* Bz: the firmware's receive sessions stall the peer. Each lasts
            * 1-3 s and carries 5-10 frames before the iPhone deletes it and
@@ -1829,18 +1851,10 @@ int main(int argc, char **argv) {
             }
           }
         }
-        while (!delba_pending.empty()) {
-          if constexpr (std::is_same_v<Dev, IwxDevice>)
-            dev.remove_rx_ba(delba_pending.front().tid, delba_pending.front().peer);
-          else
-            dev.remove_rx_ba(delba_pending.front().tid);
-          delba_pending.pop_front();
-        }
       } else {
         /* No receive Block Ack: requests go unanswered, as when a session
          * cannot be opened, and the peer sends unaggregated. */
-        addba_pending.clear();
-        delba_pending.clear();
+        ba_rx_events.clear();
       }
       /* A-MPDU sending: compiled only for backends that declare it (agg.on
        * is never set on the others). */

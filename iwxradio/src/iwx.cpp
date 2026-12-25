@@ -1907,6 +1907,8 @@ bool IwxDevice::bz_peer_recycle_tlc(unsigned slot) {
         }
         p.baid[t] = baid;
         p.token[t] = saved.token[t];
+        p.ssn[t] = rx.ssn[t];
+        p.window[t] = rx.window[t];
         p.valid |= static_cast<uint8_t>(1u << t);
         _reorder.open(baid, rx.ssn[t], rx.window[t], RxReorder::kAwdlTimeoutUs);
       }
@@ -2309,8 +2311,8 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
       _log(b);
     }
     int err = 0;
-    /* A new token is a new session with its own start sequence. */
-    if (open && p.token[tid] != token) {
+    /* A new token, SSN, or window is a new session with its own reorder state. */
+    if (open && !be201::rx_ba_params_match(p.token[tid], p.ssn[tid], p.window[tid], token, ssn, window)) {
       const int old_rm = bz_baid_remove(p.baid[tid], tid, sta);
       if (old_rm)
         _log("Block Ack: old BAID " + std::to_string(p.baid[tid]) + " remove refused (" +
@@ -2330,6 +2332,8 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
         p.baid[tid] = baid;
         p.valid |= static_cast<uint8_t>(1u << tid);
         p.token[tid] = token;
+        p.ssn[tid] = ssn;
+        p.window[tid] = window;
         _reorder.open(baid, ssn, window, RxReorder::kAwdlTimeoutUs);
         if (_card.ma) {
           _ma_ba_seen_us = now_us();
