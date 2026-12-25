@@ -17,14 +17,29 @@ constexpr uint32_t station_timeout_us(bool be201_card) {
 }
 
 // Discovery TLS bursts must not take the firmware quota from the AP.
-constexpr unsigned kBulkBurstFrames = 48u;
+constexpr unsigned kBulkBurstFrames = 24u;
 constexpr size_t kBulkMinFrameBytes = 1000u;
-constexpr uint64_t kYieldStartFrames = 48;
+constexpr uint64_t kYieldStartFrames = 24;
 constexpr size_t kYieldMinFrameBytes = 300;
 constexpr uint64_t kYieldTickUS = 25000;
 constexpr uint64_t kInteractiveHoldUS = 3000000;
 constexpr uint64_t kInputBurstFrames = 8;
 constexpr uint64_t kInputBurstUS = 600000;
+constexpr uint64_t kRxBacklogDrainUS = 250000;
+
+// The AP flushes buffered downlink packets when the station wakes up.
+// Keep feeding ApWatch a flat count so its window and hold age normally.
+struct RxBacklogFilter {
+  uint64_t last_raw = 0, rx_small_suppressed = 0, yield_resumed_us = 0;
+
+  uint64_t sample(uint64_t now, bool paused, uint64_t raw) {
+    if (raw < last_raw) rx_small_suppressed = raw;
+    else if (paused || (yield_resumed_us && now - yield_resumed_us < kRxBacklogDrainUS))
+      rx_small_suppressed += raw - last_raw;
+    last_raw = raw;
+    return raw - rx_small_suppressed;
+  }
+};
 
 constexpr bool counts_for_bulk(bool be201_tx, size_t len) {
   return len >= (be201_tx ? kBulkMinFrameBytes : 300u);
@@ -33,12 +48,13 @@ constexpr unsigned bulk_burst_threshold(bool be201_tx) {
   return be201_tx ? kBulkBurstFrames : 8u;
 }
 constexpr uint64_t yield_frame_weight(bool be201_card, bool pm_yield, bool paused, bool tx, size_t len) {
+  (void)paused;
   if (!be201_card) return tx && pm_yield ? 4 : 1;
-  return paused || len >= kYieldMinFrameBytes ? 1 : 0;
+  return len >= kYieldMinFrameBytes ? 1 : 0;
 }
 
-// Require bulk-sized frames to start a pause. During a transfer even
-// short replies count towards liveness, but only once per frame.
+// Require bulk-sized frames to start a pause. During a transfer only
+// data-sized frames (>= 300 B) prolong liveness; tiny ACKs/control frames do not.
 constexpr uint64_t yield_count(bool be201_card, bool pm_yield, bool paused, bool tx, size_t len) {
   if (be201_card && !paused && len < kBulkMinFrameBytes) return 0;
   return yield_frame_weight(be201_card, pm_yield, paused, tx, len);
@@ -50,6 +66,28 @@ constexpr bool defer_yield_for_interactive(bool be201_tx, bool ap_busy, bool ba_
 constexpr uint64_t kPeerHoldUS = 1800000;
 constexpr bool peer_live(uint64_t last, uint64_t now) {
   return last && now >= last && now - last < kPeerHoldUS;
+}
+
+// Bz retains BA sessions across transfers. Grant warmup once per active RX burst.
+struct RxBulkTrack {
+  uint64_t window_us = 0, live_us = 0;
+  unsigned frames = 0;
+
+  void note(uint64_t now, unsigned threshold = kBulkBurstFrames) {
+    if (peer_live(live_us, now)) { live_us = now; return; }
+    if (!window_us || now < window_us || now - window_us >= 1000000ull) {
+      window_us = now;
+      frames = 0;
+    }
+    if (++frames >= threshold) live_us = now;
+  }
+
+  bool live(uint64_t now) const { return peer_live(live_us, now); }
+};
+
+constexpr uint64_t rx_ba_warmup_start(uint64_t start, bool live, bool paused, bool open, uint64_t now) {
+  if (!live && !paused) return 0;
+  return live && open && !start ? now : start;
 }
 
 // PM yield leaves MAC 1's link active, so it still competes for airtime.

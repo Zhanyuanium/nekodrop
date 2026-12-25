@@ -581,6 +581,7 @@ int main(int argc, char **argv) {
     uint64_t input_frames = 0;
     sta_yield::ApWatch input_watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
     sta_yield::ApWatch rx_input_watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
+    be201::RxBacklogFilter rx_backlog;
     sta_yield::ApWatch click_watch(sta_yield::kClickBytes, sta_yield::kClickWindowUS, sta_yield::kClickHoldUS);
     bool ap_busy_logged = false;
     bool yield_announced = false;
@@ -605,12 +606,13 @@ int main(int argc, char **argv) {
     awdl::BaRxOwner ba_owner;
     uint64_t ba_kept_out = 0;
     /* Multi-peer transfer isolation: lock active_awdl_peer only after a
-     * sustained burst (BE201 TX needs 48 frames >= 1000 B in 1 s) from one
+     * sustained burst (BE201 TX needs 24 frames >= 1000 B in 1 s) from one
      * peer, preferring an actively sending TX aggregate peer, and never switch
      * away while the current peer was active within 1.8 s. */
     bool be201_tx = false;
     uint8_t active_awdl_peer[6] = {};
     uint64_t active_awdl_peer_us = 0;
+    be201::RxBulkTrack rx_bulk;
     uint8_t burst_peer[6] = {};
     uint64_t burst_window_us = 0;
     unsigned burst_frames = 0;
@@ -999,7 +1001,10 @@ int main(int argc, char **argv) {
           awdl_unicast_data += be201::yield_count(be201_card, pm_yield, yield.paused, false, f.len);
           const uint64_t t_rx = now_us();
           plan.last_data_us = t_rx;
-          if (be201::counts_for_bulk(be201_tx, f.len)) note_bulk_peer(f.data + 10, t_rx);
+          if (be201::counts_for_bulk(be201_tx, f.len)) {
+            rx_bulk.note(t_rx, be201::bulk_burst_threshold(be201_tx));
+            note_bulk_peer(f.data + 10, t_rx);
+          }
           if ((!bz_card || be201_tx) && f.len >= 16) {
             if constexpr (std::is_same_v<Dev, IwxDevice>) {
               dev.note_rx_data_from(f.data + 10, t_rx);
@@ -2192,7 +2197,10 @@ int main(int argc, char **argv) {
         if (t - yield_tick_us >= (be201_card ? be201::kYieldTickUS : 100000ull)) {
           yield_tick_us = t;
           /* The station failed, rejoined or could not pause meanwhile. */
-          if (yield.paused && !sta->yielded()) yield.resumed(t);
+          if (yield.paused && !sta->yielded()) {
+            yield.resumed(t);
+            rx_backlog.yield_resumed_us = t;
+          }
           const auto &sp = dev.sta_params();
           /* Not on a Wi-Fi 6 (HE) link for AX203 LINK_CONFIG pause (#96);
            * PM yield (FM radios and Ma) does not touch LINK_CONFIG. */
@@ -2222,7 +2230,8 @@ int main(int argc, char **argv) {
               interactive = click_watch.tick(t, sta->tx_offered_bytes());
             } else {
               const bool tx_in = input_watch.tick(t, input_frames);
-              const bool rx_in = rx_input_watch.tick(t, sta->rx_small_data_frames());
+              const auto effective_rx_small = rx_backlog.sample(t, yield.paused, sta->rx_small_data_frames());
+              const bool rx_in = rx_input_watch.tick(t, effective_rx_small);
               interactive = tx_in || rx_in;
             }
             if (be200_shared && !agg.bulk.bulk) interactive = false;
@@ -2247,8 +2256,8 @@ int main(int argc, char **argv) {
           // restart warmup while the current RX sessions are still open.
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             if (be201_tx) {
-              if (!dev.any_rx_ba_open()) rx_ba_open_us = 0;
-              else if (!rx_ba_open_us) rx_ba_open_us = t;
+              rx_ba_open_us = be201::rx_ba_warmup_start(rx_ba_open_us, rx_bulk.live(t), yield.paused,
+                                                        dev.any_rx_ba_open(), t);
             }
           }
           const bool ba_grace = rx_ba_open_us != 0 && t - rx_ba_open_us < sta_yield::kBaGraceUS;
@@ -2275,8 +2284,10 @@ int main(int argc, char **argv) {
           }
           if (a == sta_yield::Action::Pause && !sta->set_yield(true)) {
             yield.refused(t);
+            rx_backlog.yield_resumed_us = t;
             a = sta_yield::Action::None;
           } else if (a == sta_yield::Action::Resume) {
+            rx_backlog.yield_resumed_us = t;
             sta->set_yield(false);
           }
           if (a != sta_yield::Action::None) {

@@ -1215,9 +1215,46 @@ int main(int argc, char **argv) {
             "one-way input bridges short gaps then releases the AP");
     }
     {
+      be201::RxBacklogFilter filter;
+      sta_yield::ApWatch watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
+      auto rx = [&](uint64_t t, bool paused, uint64_t raw) {
+        return watch.tick(t, filter.sample(t, paused, raw));
+      };
+      CHECK(!rx(25000, false, 0) && rx(50000, false, 8), "unpaused downlink triggers on the eighth frame");
+      CHECK(!rx(4550000, true, 11), "input hold expires during PM yield");
+      constexpr uint64_t resume = 4575000;
+      filter.yield_resumed_us = resume;
+      CHECK(!rx(resume, false, 11) && !rx(resume + 125000, false, 20) &&
+            !rx(resume + 249999, false, 20) && filter.rx_small_suppressed == 12,
+            "pause and AP backlog do not trigger downlink input");
+      for (unsigned i = 0; i < 8; ++i)
+        CHECK(rx(resume + 250000 + i * 16667, false, 21 + i) == (i == 7),
+              "60 Hz downlink triggers within the same visit after drain");
+      CHECK(!rx(resume + 400000, false, 1) && rx(resume + 425000, false, 9),
+            "downlink counter reset rebases the suppressed offset");
+      using be201::rx_ba_warmup_start;
+      CHECK(rx_ba_warmup_start(0, true, false, true, 100) == 100 &&
+            rx_ba_warmup_start(100, true, false, true, 200) == 100 &&
+            rx_ba_warmup_start(100, false, true, true, 300) == 100 &&
+            rx_ba_warmup_start(100, false, false, true, 400) == 0 &&
+            rx_ba_warmup_start(0, true, false, true, 500) == 500,
+            "retained BA warms once per transfer across repeated ADDBA and pauses");
+      be201::RxBulkTrack rx_bulk;
+      for (unsigned i = 0; i + 1 < be201::kBulkBurstFrames; ++i)
+        rx_bulk.note(100000 + i * 1000);
+      CHECK(!rx_bulk.live(125000), "small RX handshake bursts do not trigger RX BA warmup");
+      rx_bulk.note(125000);
+      CHECK(rx_bulk.live(125000) && rx_bulk.live(125000 + be201::kPeerHoldUS - 1),
+            "24 large RX frames activate RX BA warmup");
+      rx_bulk.note(125000 + be201::kPeerHoldUS - 1);
+      CHECK(rx_bulk.live(125000 + be201::kPeerHoldUS) &&
+            !rx_bulk.live(125000 + 2 * be201::kPeerHoldUS),
+            "RX bulk liveness renews while active and expires after idle hold");
+    }
+    {
       using sta_yield::Action;
       CHECK(!be201::counts_for_bulk(true, 999) && be201::counts_for_bulk(true, 1000) &&
-            be201::bulk_burst_threshold(true) == 48 && be201::kYieldStartFrames == 48 &&
+            be201::bulk_burst_threshold(true) == 24 && be201::kYieldStartFrames == 24 &&
             !be201::counts_for_bulk(false, 299) && be201::counts_for_bulk(false, 300) &&
             be201::bulk_burst_threshold(false) == 8, "bulk thresholds isolate BE201 TX aggregation");
       CHECK(be201::yield_count(false, true, false, true, 60) == 4 &&
@@ -1236,14 +1273,16 @@ int main(int argc, char **argv) {
       for (unsigned i = 0; i < 75; ++i)
         frames += be201::yield_count(true, true, false, true, i < 2 ? 80 : 999);
       CHECK(!frames && tick() == Action::None, "discovery and small TLS frames never start PM yield");
-      for (unsigned i = 0; i < 47; ++i)
+      for (unsigned i = 0; i + 1 < be201::kYieldStartFrames; ++i)
         frames += be201::yield_count(true, true, false, i % 2 == 0, 1000);
-      CHECK(tick() == Action::None, "47 large frames fall short of a BE201 transfer");
+      CHECK(tick() == Action::None, "23 large frames fall short of a BE201 transfer");
       frames += be201::yield_count(true, true, false, false, 1000);
-      CHECK(tick() == Action::Pause, "48 large frames in either direction start PM yield");
+      CHECK(tick() == Action::Pause, "24 large frames in either direction start PM yield");
       frames += be201::yield_count(true, true, true, true, 60);
-      CHECK(frames == 49 && y.tick(t + y.idle_us, frames, true) == Action::Resume &&
-            y.why == sta_yield::Why::Idle, "a single TX cannot prolong a quiet pause");
+      CHECK(frames == be201::kYieldStartFrames && y.tick(t + y.idle_us, frames, true) == Action::Resume &&
+            y.why == sta_yield::Why::Idle, "tiny control frames cannot prolong a quiet pause");
+      CHECK(be201::yield_count(true, true, true, false, be201::kYieldMinFrameBytes) == 1,
+            "data-sized frames maintain liveness while paused");
     }
     {
       using sta_yield::Action;
