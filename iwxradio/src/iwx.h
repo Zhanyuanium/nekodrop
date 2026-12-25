@@ -446,7 +446,7 @@ private:
   int bz_peer_tlc(unsigned sta, bool vht, bool two, bool he = false);
   bool bz_retire_stale_tlc(int keep_slot);
   bool bz_peer_drop(unsigned slot);
-  bool bz_peer_remove(unsigned slot, bool notify_rx);
+  bool bz_peer_remove(unsigned slot, bool notify_rx, be201::RxBaSnapshot *snapshot = nullptr);
   bool bz_peer_recycle_tlc(unsigned slot);
   /* Takes the A-MPDU queue off the peer station it is bound to (MLD listener). */
   bool bz_agg_queue_drop();
@@ -454,7 +454,7 @@ private:
   int bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t window, uint32_t &baid);
   void open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window,
                        uint64_t timeout_us = RxReorder::kStaTimeoutUs);
-  void close_rx_reorder(uint32_t baid);
+  bool close_rx_reorder(uint32_t baid, uint16_t *final_ssn = nullptr, uint16_t *final_window = nullptr);
   void retire_deferred_rx_baid(uint32_t baid);
   int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
   int bz_session_protect(unsigned link_id, unsigned mac_id, uint32_t duration_tu);

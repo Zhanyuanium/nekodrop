@@ -1824,7 +1824,7 @@ bool IwxDevice::bz_peer_drop(unsigned slot) {
   return bz_peer_remove(slot, true);
 }
 
-bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx) {
+bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx, be201::RxBaSnapshot *snapshot) {
   BzPeer &p = _bz_peers[slot];
   if (!p.used) return true;
   if (_agg_slot == static_cast<int>(slot) && !bz_agg_queue_drop()) return false;
@@ -1840,7 +1840,19 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx) {
           !_bz_rx_delba.record(p.addr, static_cast<uint8_t>(1u << t)))
         _log("Bz: RX DELBA queue full, notice dropped");
       if (!err) {
-        close_rx_reorder(p.baid[t]);
+        if (snapshot) {
+          uint16_t ssn = 0, win = 0;
+          if (close_rx_reorder(p.baid[t], &ssn, &win)) {
+            snapshot->ssn[t] = ssn;
+            snapshot->window[t] = win;
+            snapshot->restorable |= static_cast<uint8_t>(1u << t);
+          } else {
+            _log("aggregate: missing RX reorder session on station " + std::to_string(sta) +
+                 ", tid " + std::to_string(t) + ", falling back to DELBA");
+          }
+        } else {
+          close_rx_reorder(p.baid[t]);
+        }
         be201::close_rx_ba_tid(p, t);
         if (late_listener()) bz_recount_ba_tids();
       }
@@ -1868,19 +1880,11 @@ bool IwxDevice::bz_peer_recycle_tlc(unsigned slot) {
   const BzPeer saved = p;
   const unsigned sta = bz_peer_sta_id(slot);
   be201::RxBaSnapshot rx{saved.valid};
-  for (unsigned t = 0; t < 8; ++t) {
-    if (!(saved.valid & (1u << t))) continue;
-    if (_reorder.session_state(saved.baid[t], rx.ssn[t], rx.window[t]))
-      rx.restorable |= static_cast<uint8_t>(1u << t);
-    else
-      _log("aggregate: missing RX reorder session on station " + std::to_string(sta) +
-           ", tid " + std::to_string(t) + ", falling back to DELBA");
-  }
 
   // close() flushes buffered frames through emit_rx. Defer callbacks until
   // the next poll so they cannot change the slot midway through removal.
   ++_cmd_depth;
-  bool ok = bz_peer_remove(slot, false);
+  bool ok = bz_peer_remove(slot, false, &rx);
   if (ok && rx.needs_station()) {
     // Removal cleared all TX state. An RX-only station consumes no TLC slot.
     const int err = bz_peer_sta_cfg(sta, saved.addr, false);
@@ -2168,11 +2172,12 @@ void IwxDevice::open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window, ui
   _reorder.open(baid, ssn, window, timeout_us);
 }
 
-void IwxDevice::close_rx_reorder(uint32_t baid) {
+bool IwxDevice::close_rx_reorder(uint32_t baid, uint16_t *final_ssn, uint16_t *final_window) {
   // Replay REMOVE-time RX through the old window before flushing its holes.
   // Capture all output so callbacks cannot mutate the queue during the scan.
   std::vector<DeferredRx> flushed;
   size_t insert_pos = _deferred_rx.size();
+  bool had_session = false;
   {
     struct ResetSink {
       std::vector<DeferredRx> *&sink;
@@ -2199,9 +2204,12 @@ void IwxDevice::close_rx_reorder(uint32_t baid) {
       }
       d.cancelled = true;
     }
+    // TLC restore must skip every frame about to be flushed, including replayed MPDUs.
+    if (final_ssn && final_window)
+      had_session = _reorder.session_state(baid, *final_ssn, *final_window);
     _reorder.close(baid);
   }
-  if (flushed.empty()) return;
+  if (flushed.empty()) return had_session;
   if (_cmd_depth == 0 && _rx_batch_depth == 0 && !_delivering_deferred && _nic_locks == 0 &&
       _deferred_rx.empty()) {
     for (auto &d : flushed) {
@@ -2213,6 +2221,7 @@ void IwxDevice::close_rx_reorder(uint32_t baid) {
     _deferred_rx.insert(_deferred_rx.begin() + insert_pos, std::make_move_iterator(flushed.begin()),
                         std::make_move_iterator(flushed.end()));
   }
+  return had_session;
 }
 
 void IwxDevice::retire_deferred_rx_baid(uint32_t baid) {

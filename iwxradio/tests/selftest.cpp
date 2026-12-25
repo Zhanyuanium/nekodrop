@@ -2869,6 +2869,35 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
   CHECK(delivered == std::vector<uint16_t>({100, 101, 99, 100, 101}) &&
         dev->_reorder.session_state(3, head, window) && head == 102,
         "reused BAID accepts the same sequence numbers independently");
+
+  const auto recycle = [&](uint16_t start, uint16_t buffered, uint16_t deferred, uint16_t next) {
+    delivered.clear();
+    dev->open_rx_reorder(3, start, 64, RxReorder::kAwdlTimeoutUs);
+    receive(buffered, start);
+    CHECK(delivered.empty() && dev->_deferred_rx.empty(), "missing head holds the first MPDU");
+    dev->_cmd_depth = 1;
+    receive(deferred, start);
+    CHECK(dev->_deferred_rx.size() == 1 && dev->_deferred_rx.front().raw,
+          "BAID REMOVE wait defers the second MPDU");
+    uint16_t final_ssn = 0, final_window = 0;
+    CHECK(dev->close_rx_reorder(3, &final_ssn, &final_window) &&
+          final_ssn == next && final_window == 64 && delivered.empty(),
+          "TLC snapshot includes REMOVE-time MPDUs before close flushes the window");
+    dev->open_rx_reorder(3, final_ssn, final_window, RxReorder::kAwdlTimeoutUs);
+    dev->_cmd_depth = 0;
+    dev->deliver_deferred();
+    CHECK(delivered == std::vector<uint16_t>({buffered, deferred}),
+          "TLC recycle delivers both old MPDUs in order");
+    const auto old = dev->_reorder.stats().dropped_old;
+    receive(deferred, next);
+    CHECK(dev->_reorder.stats().dropped_old == old + 1 && delivered.size() == 2,
+          "restored session drops a retransmission of the deferred MPDU");
+    receive(next, next + 1);
+    CHECK(delivered == std::vector<uint16_t>({buffered, deferred, next}),
+          "restored session delivers the next MPDU immediately");
+  };
+  recycle(99, 100, 101, 102);
+  recycle(4094, 4095, 0, 1);
 }
 
 void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
