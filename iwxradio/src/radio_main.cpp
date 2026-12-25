@@ -573,7 +573,7 @@ int main(int argc, char **argv) {
     uint32_t rx_data_to_us = 0;
     /* AWDL unicast data frames both ways, and the station's pause during
      * AWDL transfers (sta_yield.h). */
-    uint64_t awdl_unicast_data = 0, yield_tick_us = 0;
+    uint64_t awdl_start_data = 0, awdl_keepalive_data = 0, yield_tick_us = 0;
     sta_yield::Controller yield;
     /* Whether the access point itself is carrying traffic (sta_yield.h), which
      * on the BE211 decides how much of the air AWDL may take. */
@@ -594,56 +594,18 @@ int main(int argc, char **argv) {
     const auto milestone = [&](const char *what, const std::string &detail) {
       log_line(radio::format_discovery_milestone(what, GetTickCount64() - listen_ms, detail));
     };
-    struct BaRxEvent {
-      bool is_delba = false;
-      awdl::AddbaRequest addba{};
-      uint8_t delba_peer[6] = {};
-      uint8_t delba_tid = 0;
-    };
-    std::deque<BaRxEvent> ba_rx_events;
+    be201::BaRxEventQueue<awdl::AddbaRequest> ba_rx_events;
     uint64_t last_rx_ucast_us = 0, rx_ba_open_us = 0;
     uint8_t rx_ba_peer[6] = {};
     bool have_rx_ba_peer = false;
     awdl::BaRxOwner ba_owner;
     uint64_t ba_kept_out = 0;
-    /* Multi-peer transfer isolation: lock active_awdl_peer only after a
-     * sustained burst (BE201 TX needs 24 frames >= 1000 B in 1 s) from one
-     * peer, preferring an actively sending TX aggregate peer, and never switch
-     * away while the current peer was active within 1.8 s. */
+    /* BE201 TX requires weight 24 from one peer in 1 s. Frames >= 1000 B
+     * count once, >= 1350 B twice (12 full-MTU frames). Keep the confirmed
+     * peer while it remains active within the 1.8 s hold. */
     bool be201_tx = false;
-    uint8_t active_awdl_peer[6] = {};
-    uint64_t active_awdl_peer_us = 0;
+    be201::ActivePeerTracker active_peers;
     be201::RxBulkTrack rx_bulk;
-    uint8_t burst_peer[6] = {};
-    uint64_t burst_window_us = 0;
-    unsigned burst_frames = 0;
-    const auto note_bulk_peer = [&](const uint8_t peer[6], uint64_t t_now, unsigned weight = 1u) {
-      if (!weight) return;
-      // Once the BE201 transfer expires, require a fresh burst before
-      // taking the low-latency quota back from the station (#695).
-      if (be201_tx && !be201::peer_live(active_awdl_peer_us, t_now)) active_awdl_peer_us = 0;
-      if (active_awdl_peer_us && t_now >= active_awdl_peer_us &&
-          std::memcmp(active_awdl_peer, peer, 6) == 0) {
-        active_awdl_peer_us = t_now;
-        return;
-      }
-      const uint64_t window_us = be201_tx ? sta_yield::kBusyWindowUS : 500000ull;
-      if (!burst_window_us || t_now < burst_window_us || t_now - burst_window_us >= window_us ||
-          std::memcmp(burst_peer, peer, 6) != 0) {
-        std::memcpy(burst_peer, peer, 6);
-        burst_window_us = t_now;
-        burst_frames = weight;
-      } else {
-        burst_frames += weight;
-      }
-      if (burst_frames >= be201::bulk_burst_threshold(be201_tx)) {
-        const bool old_active = be201::peer_live(active_awdl_peer_us, t_now);
-        if (!old_active) {
-          std::memcpy(active_awdl_peer, peer, 6);
-          active_awdl_peer_us = t_now;
-        }
-      }
-    };
     /* Experimental A-MPDU sending to one peer (ForbiddenItlwm's
      * -itlawdlcoexbatx, awdlCoexBaHandle and awdlCoexDataPump): a bulk send to
      * a peer gets its firmware station, an aggregation queue and our ADDBA
@@ -661,7 +623,7 @@ int main(int argc, char **argv) {
       unsigned asks = 0, resume_failures = 0, stalls = 0, wh_stalls = 0;
       uint16_t peer_window = awdl::kBaWindowMax;
       uint64_t ask_started_us = 0, last_ask_us = 0, rest_until_us = 0, last_peer_us = 0, last_agg_us = 0,
-               last_bulk_us = 0, retry_us = 0, agreed_us = 0;
+               last_bulk_us = 0, confirmed_bulk_us = 0, retry_us = 0, agreed_us = 0;
       bool answered = false, refused = false, delba = false, direct = false;
       std::deque<std::vector<uint8_t>> wait; /* frames for the peer, in order, for the aggregate queue */
       awdl_sched::PeerSchedule sched{};
@@ -694,14 +656,9 @@ int main(int argc, char **argv) {
       else return 0u;
     };
     const auto active_xfer_peer = [&](uint64_t t) -> const uint8_t * {
-      const uint64_t tx_ts = be201_tx ? agg.last_bulk_us : agg.last_agg_us;
-      if (agg.on && agg.step == Agg::Agreed &&
-          (!agg.wait.empty() || agg_queued() > 0 ||
-           (tx_ts && t >= tx_ts && t - tx_ts < 1800000ull)))
-        return agg.peer;
-      if (be201::peer_live(active_awdl_peer_us, t))
-        return active_awdl_peer;
-      return nullptr;
+      return be201::select_active_xfer_peer(be201_tx, agg.on && agg.step == Agg::Agreed, agg.peer,
+                                            !agg.wait.empty() || agg_queued() > 0, agg.last_agg_us,
+                                            agg.confirmed_bulk_us, active_peers, t);
     };
     /* A-MPDU frames go out with no rate from us: the firmware picks one rate for
      * the whole chain from the TLC_MNG_CONFIG_CMD v6 table that agg_enable installs
@@ -774,6 +731,7 @@ int main(int argc, char **argv) {
       be200_shared = dev.card().be200_shared_tx && sta && opt.sta_yield && !opt.sta_yield_hold;
     }
     const bool be201_interactive = be201_card && !opt.sta_yield_hold;
+    yield.fresh_start_after_resume = be201_card;
     if (be201_card) yield.busy_frames = be201::kYieldStartFrames;
     /* Ma keeps Block Ack: declined, the iPhone sent no data frame at all
      * (hardware, 7E40, 2026-12-01). */
@@ -1001,12 +959,13 @@ int main(int argc, char **argv) {
         if (++rx_to_us == 1) milestone("frame addressed to us", "");
         if ((f.data[0] & 0x0c) == 0x08) {
           rx_data_to_us++;
-          awdl_unicast_data += be201::yield_count(be201_card, pm_yield, yield.paused, false, f.len);
+          awdl_start_data += be201::yield_start_weight(be201_card, pm_yield, false, f.len);
+          awdl_keepalive_data += be201::yield_keepalive_weight(be201_card, pm_yield, false, f.len);
           const uint64_t t_rx = now_us();
           plan.last_data_us = t_rx;
           if (const unsigned w = be201::bulk_frame_weight(be201_tx, f.len)) {
-            rx_bulk.note(t_rx, be201::bulk_burst_threshold(be201_tx), w);
-            note_bulk_peer(f.data + 10, t_rx, w);
+            rx_bulk.note(f.data + 10, t_rx, be201::bulk_burst_threshold(be201_tx), w);
+            active_peers.note(f.data + 10, t_rx, be201_tx, w);
           }
           if ((!bz_card || be201_tx) && f.len >= 16) {
             if constexpr (std::is_same_v<Dev, IwxDevice>) {
@@ -1033,21 +992,9 @@ int main(int argc, char **argv) {
           log_line(b);
         }
         if (awdl::parse_addba_request(f.data, f.len, dev_address, &req)) {
-          if (ba_rx_events.size() < 32) {
-            BaRxEvent ev{};
-            ev.addba = req;
-            ba_rx_events.push_back(ev);
-          }
+          ba_rx_events.push_addba(req);
         } else if (awdl::parse_delba(f.data, f.len, dev_address, &sender, &tid)) {
-          if (sender) {
-            if (ba_rx_events.size() < 32) {
-              BaRxEvent ev{};
-              ev.is_delba = true;
-              std::memcpy(ev.delba_peer, f.data + 10, 6);
-              ev.delba_tid = tid;
-              ba_rx_events.push_back(ev);
-            }
-          }
+          if (sender) ba_rx_events.push_delba(f.data + 10, tid);
           else if (agg.on && tid == 0 && std::memcmp(f.data + 10, agg.peer, 6) == 0) agg.delba = true;
         } else if (agg.on && agg.step == Agg::Asking && awdl::parse_addba_answer(f.data, f.len, dev_address, &ans) &&
                    std::memcmp(f.data + 10, agg.peer, 6) == 0 && ans.token == agg.token && ans.tid == 0) {
@@ -1158,7 +1105,7 @@ int main(int argc, char **argv) {
       awdl::UnicastRetry tx{};
       uint64_t queued_us = 0; /* Bz: when it entered the queue (peer gating) */
       bool ends_ba = false;
-      int rx_ba_tid = -1; // Bz ADDBA acceptance or recipient DELBA
+      int rx_ba_tid = -1; // ADDBA response or recipient DELBA
       bool superseded = false;
     };
     std::deque<Unicast> uq;
@@ -1286,7 +1233,7 @@ int main(int argc, char **argv) {
        * traffic stall behind gate holds, #4), and never gate management frames. */
       bool gate_closed = false;
       const bool agg_tx_active = !be201_tx || agg.bulk.bulk || !agg.wait.empty() || agg_queued() > 0 ||
-                                 (agg.last_bulk_us && now >= agg.last_bulk_us && now - agg.last_bulk_us < 500000);
+                                 be201::within_us(now, agg.last_bulk_us, 500000);
       if (agg.on && agg.step == Agg::Agreed && agg_tx_active && agg.have_sched_peer && agg.sched.known() &&
           agg.sched.fresh(now)) {
         const bool dozing = agg.sched.presentEntries() <= awdl_sched::kPeerDozeMaxEntries &&
@@ -1368,6 +1315,17 @@ int main(int argc, char **argv) {
     const auto may_send = [&] {
       return radio::channel_allows_tx(dev.channel(), chan_flags(dev.channel()), beacon_heard, Dev::kCapabilities);
     };
+    uint16_t mgmt_seq = 0;
+    const auto queue_recipient_delba = [&](const uint8_t *peer, uint8_t tid) {
+      if (!may_send()) {
+        be201::cancel_rx_ba(uq, peer, tid);
+        return;
+      }
+      static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+      uint8_t delba[awdl::kDelbaLength];
+      awdl::build_delba(delba, peer, dev_address, kAwdlBssid, tid, /*initiator=*/false, ++mgmt_seq);
+      be201::queue_rx_ba(uq, delba, sizeof(delba), tid);
+    };
     bool channel_open = radio::channel_active(dev.channel(), chan_flags(dev.channel()));
     /* One scan, 10 s after start, while the AWDL channel is passive and no
      * beacon unlocked it: access points' Country elements let the firmware
@@ -1445,7 +1403,6 @@ int main(int argc, char **argv) {
       if constexpr (std::is_same_v<Dev, IwxDevice>) return dev.same_channel_station();
       else return false;
     };
-    uint16_t mgmt_seq = 0;
     uint64_t ba_answers = 0, ba_declined = 0;
     if constexpr (std::is_same_v<Dev, IwxDevice>)
       initial_address.pending = dev.be201_txagg() || (sta && dev.card().wait_for_awdl_address);
@@ -1495,6 +1452,15 @@ int main(int argc, char **argv) {
      * other cards and backends have it from the start. */
     bool listener_ready = true;
     unsigned listener_epoch = 0;
+    const auto reset_awdl_transfer_state = [&] {
+      rx_bulk.reset();
+      active_peers.reset();
+      agg.confirmed_bulk_us = 0;
+      rx_ba_open_us = last_rx_ucast_us = 0;
+      have_rx_ba_peer = false;
+      ba_owner = awdl::BaRxOwner{};
+      ba_rx_events.clear();
+    };
     const auto update_listener = [&] {
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
         if (!dev.late_listener()) return;
@@ -1521,7 +1487,7 @@ int main(int argc, char **argv) {
           mcastq.clear();
           inflight = 0;
           uq_dropped += dropped;
-          ba_rx_events.clear();
+          reset_awdl_transfer_state();
           log_line("station: AWDL listener down: " + std::to_string(dropped) + " frames dropped");
         }
         if (ready_now && (!listener_ready || replaced))
@@ -1563,8 +1529,10 @@ int main(int argc, char **argv) {
           TxRate rate;
           const bool unicast = !(frame[4] & 1);
           const bool data = (frame[0] & 0x0c) == 0x08;
-          if (data && unicast)
-            awdl_unicast_data += be201::yield_count(be201_card, pm_yield, yield.paused, true, len);
+          if (data && unicast) {
+            awdl_start_data += be201::yield_start_weight(be201_card, pm_yield, true, len);
+            awdl_keepalive_data += be201::yield_keepalive_weight(be201_card, pm_yield, true, len);
+          }
           if (opt.coex_plan) {
             const uint64_t t = now_us();
             if (data && unicast) {
@@ -1622,8 +1590,8 @@ int main(int argc, char **argv) {
                * forever once the TX bulk burst has drained. */
               via_agg = to_peer && agg.step == Agg::Agreed && agg_ready() &&
                         (agg.bulk.bulk || len >= 1200 || !agg.wait.empty() || agg_queued() > 0 ||
-                         (be201_tx ? (agg.last_bulk_us && t - agg.last_bulk_us < 200000)
-                                   : (agg.last_agg_us && t - agg.last_agg_us < 500000)));
+                         (be201_tx ? be201::within_us(t, agg.last_bulk_us, 200000)
+                                   : be201::within_us(t, agg.last_agg_us, 500000)));
             }
             if (via_agg) {
               if (agg.wait.size() >= kQueueLimit) agg.dropped++;
@@ -1632,7 +1600,9 @@ int main(int argc, char **argv) {
                 if (len >= 1200) agg.last_bulk_us = t_agg;
                 agg.wait.emplace_back(frame, frame + len);
                 if (data) {
-                  if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) note_bulk_peer(frame + 4, t_agg, w);
+                  if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) {
+                    if (active_peers.note(frame + 4, t_agg, be201_tx, w)) agg.confirmed_bulk_us = t_agg;
+                  }
                 }
               }
             } else if (uq.size() >= kQueueLimit) uq_dropped++;
@@ -1640,7 +1610,8 @@ int main(int argc, char **argv) {
               const uint64_t t_q = now_us();
               uq.push_back({std::vector<uint8_t>(frame, frame + len), rate, data, {}, t_q});
               if (data) {
-                if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) note_bulk_peer(frame + 4, t_q, w);
+                if (const unsigned w = be201::bulk_frame_weight(be201_tx, len))
+                  active_peers.note(frame + 4, t_q, be201_tx, w);
               }
             }
           } else if (bz_card) {
@@ -1712,12 +1683,8 @@ int main(int argc, char **argv) {
                 else
                   dev.remove_rx_ba(t);
               }
-              rx_ba_open_us = 0;
-              last_rx_ucast_us = 0;
-              have_rx_ba_peer = false;
-              ba_rx_events.clear();
-              ba_owner = awdl::BaRxOwner{};
             }
+            reset_awdl_transfer_state();
           }
           const bool updated = dev.set_address(req.payload.data());
           update_listener();
@@ -1770,11 +1737,10 @@ int main(int argc, char **argv) {
         ba_rx_events.clear();
       }
       if constexpr (caps.supports_rx_ba) {
-        while (!ba_rx_events.empty()) {
-          const BaRxEvent ev = ba_rx_events.front();
-          ba_rx_events.pop_front();
+        decltype(ba_rx_events)::Event ev{};
+        while (ba_rx_events.pop(ev)) {
           if (ev.is_delba) {
-            if (bz_card) be201::cancel_rx_ba(uq, ev.delba_peer, ev.delba_tid);
+            be201::cancel_rx_ba(uq, ev.delba_peer, ev.delba_tid);
             if constexpr (std::is_same_v<Dev, IwxDevice>)
               dev.remove_rx_ba(ev.delba_tid, ev.delba_peer);
             else
@@ -1782,7 +1748,10 @@ int main(int argc, char **argv) {
             continue;
           }
           const awdl::AddbaRequest &r = ev.addba;
-          if (!r.immediate) continue;
+          if (!r.immediate) {
+            be201::cancel_rx_ba(uq, r.peer, r.tid);
+            continue;
+          }
           /* Bz: the firmware's receive sessions stall the peer. Each lasts
            * 1-3 s and carries 5-10 frames before the iPhone deletes it and
            * asks again, ~7 KB/s; the one fast upload went unaggregated
@@ -1800,7 +1769,10 @@ int main(int argc, char **argv) {
           if (!decline) {
             if (!dev.add_rx_ba(r.peer, r.tid, r.ssn, r.window, r.token)) {
               if constexpr (std::is_same_v<Dev, IwxDevice>) decline = true;
-              else continue;
+              else {
+                be201::cancel_rx_ba(uq, r.peer, r.tid);
+                continue;
+              }
             }
           }
           if (!decline) {
@@ -1833,22 +1805,14 @@ int main(int argc, char **argv) {
             log_line(std::string("Ma: ADDBA answer") + (may_send() ? "" : " (not sent)") + ":" + hexs);
           }
           if (may_send()) {
-            if (bz_card && !decline) be201::queue_rx_ba(uq, answer, sizeof(answer), r.tid);
-            else uq.push_front({std::vector<uint8_t>(answer, answer + sizeof(answer)), TxRate{}, false});
+            be201::queue_rx_ba(uq, answer, sizeof(answer), r.tid);
             if (decline) ba_declined++;
             else ba_answers++;
-          }
+          } else be201::cancel_rx_ba(uq, r.peer, r.tid);
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
-            static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
             uint8_t ev_peer[6] = {};
             uint8_t ev_tid = 0;
-            while (dev.take_closed_rx_ba(ev_peer, ev_tid)) {
-              if (may_send()) {
-                uint8_t delba[awdl::kDelbaLength];
-                awdl::build_delba(delba, ev_peer, dev_address, kAwdlBssid, ev_tid, false, ++mgmt_seq);
-                uq.push_back({std::vector<uint8_t>(delba, delba + sizeof(delba)), TxRate{}, false});
-              }
-            }
+            while (dev.take_closed_rx_ba(ev_peer, ev_tid)) queue_recipient_delba(ev_peer, ev_tid);
           }
         }
       } else {
@@ -1901,6 +1865,7 @@ int main(int argc, char **argv) {
             agg.kept_check = false;
           }
           agg.step = Agg::Off;
+          agg.confirmed_bulk_us = 0;
           agg.answered = agg.refused = agg.delba = false;
           log_line(std::string("aggregate: stopped (") + why + ")");
         };
@@ -1948,7 +1913,7 @@ int main(int argc, char **argv) {
             std::memcpy(agg.peer, agg.dest, 6);
             if (be201_tx) {
               agg.last_agg_us = 0;
-              agg.last_bulk_us = 0;
+              agg.last_bulk_us = agg.confirmed_bulk_us = 0;
               if (std::memcmp(agg.sched_peer, agg.peer, 6)) {
                 agg.have_sched_peer = false;
                 agg.sched_rx_us = 0;
@@ -2072,7 +2037,7 @@ int main(int argc, char **argv) {
            * awdlCoexBaPauseStep): only while aggregate frames move or wait. */
           const uint64_t move_ts = be201_tx ? agg.last_bulk_us : agg.last_agg_us;
           const bool moving = agg.peer_bulk.note(t, static_cast<uint32_t>(dev.agg_stats().frames)) || agg.bulk.bulk ||
-                              (move_ts && t - move_ts < 500000);
+                              be201::within_us(t, move_ts, 500000);
           const bool have_peer_sched = agg.have_sched_peer && std::memcmp(agg.sched_peer, agg.peer, 6) == 0;
           const bool active_flow = moving || dev.agg_queued() > 0 || !agg.wait.empty();
           const bool want = active_flow && have_peer_sched && agg.sched.shouldPause(t);
@@ -2119,7 +2084,10 @@ int main(int argc, char **argv) {
             if (agg_transmit(qos, agg_r) < 0) break;
             agg.wait.pop_front();
             agg.last_agg_us = t;
-            if (bulk_frame) agg.last_bulk_us = t;
+            if (bulk_frame) {
+              agg.last_bulk_us = t;
+              if (be201::peer_live(agg.confirmed_bulk_us, t)) agg.confirmed_bulk_us = t;
+            }
             agg_sent = true;
           }
           if (agg_sent) dev.kick_agg(); /* one doorbell for the whole A-MPDU batch */
@@ -2269,13 +2237,11 @@ int main(int argc, char **argv) {
               ap_busy_logged = ap_busy;
               if (!ap_busy)
                 log_line("station: the access point is quiet; back to 4.5 s AWDL bursts");
-              else if (be201_tx)
+              else if (be201_tx || be201_interactive)
                 log_line(std::string("station: BE201 Wi-Fi active (") +
                          (down ? "down" : tx_in && rx_in ? "tx+rx" : tx_in ? "tx" : "rx") +
-                         "); firmware dynamic airtime sharing after BA warmup");
-              else if (be201_interactive)
-                log_line(down ? "station: BE201 downlink active; 600 ms AWDL bursts / 100 ms Wi-Fi visits"
-                              : "station: Windows is sending; short AWDL bursts (BE201 600 ms / 100 ms Wi-Fi visits)");
+                         (be201_tx ? "); firmware dynamic airtime sharing after BA warmup"
+                                   : "); 600 ms AWDL bursts / 100 ms Wi-Fi visits"));
               else
                 log_line(interactive ? "station: Windows is sending; short AWDL bursts after BA warmup"
                                      : "station: the access point is in use; a third of the air in 200 ms windows");
@@ -2287,11 +2253,12 @@ int main(int argc, char **argv) {
           // restart warmup while the current RX sessions are still open.
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             if (be201_tx) {
-              rx_ba_open_us = be201::rx_ba_warmup_start(rx_ba_open_us, rx_bulk.live(t), yield.paused,
-                                                        dev.any_rx_ba_open(), t);
+              const bool rx_live_ba = rx_bulk.any_live_with_ba(
+                  t, [&](const uint8_t *mac) { return dev.rx_ba_open_for_peer(mac); });
+              rx_ba_open_us = be201::rx_ba_warmup_start(rx_ba_open_us, rx_live_ba, yield.paused, rx_live_ba, t);
             }
           }
-          const bool ba_grace = rx_ba_open_us != 0 && t - rx_ba_open_us < sta_yield::kBaGraceUS;
+          const bool ba_grace = be201::within_us(t, rx_ba_open_us, sta_yield::kBaGraceUS);
           const bool defer = be201::defer_yield_for_interactive(be201_tx, ap_busy, ba_grace);
           const uint64_t busy_pause = be201_interactive ? (be201_tx ? sta_yield::kBaGraceUS : be201::kInputBurstUS)
               : nd_ap_pause(ba_grace, interactive, sta_yield::kBaGraceUS, sta_yield::kApBusyPauseUS);
@@ -2309,7 +2276,7 @@ int main(int argc, char **argv) {
           } else if (!hold_for_ba) {
             yield_ba_hold_logged = false;
           }
-          sta_yield::Action a = yield.tick(t, awdl_unicast_data, eligible && !defer);
+          sta_yield::Action a = yield.tick(t, awdl_start_data, awdl_keepalive_data, eligible && !defer);
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             if (be201_tx) dev.set_sta_visiting(ap_busy && yield.visiting(t));
           }
@@ -2389,16 +2356,9 @@ int main(int argc, char **argv) {
         const uint64_t t_now = now_us();
         if constexpr (std::is_same_v<Dev, IwxDevice>) {
           if (dev.retire_idle_rx_ba(t_now, awdl::kBaRxIdleEndUS)) {
-            static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
             uint8_t ev_peer[6] = {};
             uint8_t ev_tid = 0;
-            while (dev.take_closed_rx_ba(ev_peer, ev_tid)) {
-              if (may_send()) {
-                uint8_t delba[awdl::kDelbaLength];
-                awdl::build_delba(delba, ev_peer, dev_address, kAwdlBssid, ev_tid, false, ++mgmt_seq);
-                uq.push_back({std::vector<uint8_t>(delba, delba + sizeof(delba)), TxRate{}, false});
-              }
-            }
+            while (dev.take_closed_rx_ba(ev_peer, ev_tid)) queue_recipient_delba(ev_peer, ev_tid);
             log_line("Block Ack: receive session idle for 60 s, closed");
           }
         } else {
@@ -2406,7 +2366,6 @@ int main(int argc, char **argv) {
           for (unsigned t = 0; t < 8; t++) any_ba |= dev.rx_ba_open(t);
           if (any_ba && !rx_ba_open_us) rx_ba_open_us = t_now;
           if (any_ba && awdl::ba_rx_idle_retire_applicable(bz_card, rx_ba_open_us, last_rx_ucast_us, t_now)) {
-            static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
             bool still_open = false, any_closed = false;
             for (unsigned t = 0; t < 8; t++) {
               if (!dev.rx_ba_open(t)) continue;
@@ -2416,12 +2375,7 @@ int main(int argc, char **argv) {
                 continue;
               }
               any_closed = true;
-              if (have_rx_ba_peer && may_send()) {
-                uint8_t delba[awdl::kDelbaLength];
-                awdl::build_delba(delba, rx_ba_peer, dev_address, kAwdlBssid, static_cast<uint8_t>(t), false,
-                                  ++mgmt_seq);
-                uq.push_back({std::vector<uint8_t>(delba, delba + sizeof(delba)), TxRate{}, false});
-              }
+              if (have_rx_ba_peer) queue_recipient_delba(rx_ba_peer, static_cast<uint8_t>(t));
             }
             if (any_closed) log_line("Block Ack: receive session idle for 60 s, closed");
             if (!still_open) {
@@ -2532,16 +2486,12 @@ int main(int argc, char **argv) {
         // Peer eviction, TLC handoff and stall recovery all run on this
         // thread. Queue only after releasing the NIC lock, before pump().
         if (bz_card && listener_ready && may_send()) {
-          dev.drain_bz_rx_delba([&](const uint8_t *peer, uint8_t tid) {
-            static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-            uint8_t delba[awdl::kDelbaLength];
-            awdl::build_delba(delba, peer, dev_address, kAwdlBssid, tid, /*initiator=*/false, ++mgmt_seq);
-            be201::queue_rx_ba(uq, delba, sizeof(delba), tid);
-          });
+          dev.drain_bz_rx_delba(queue_recipient_delba);
         }
       }
       if (pump()) busy = true;
-      const bool uq_held = pm_yield && yield.visiting(now_us());
+      const bool uq_held = pm_yield && yield.visiting(now_us()) &&
+                           (!be201_card || be201::mute_awdl_during_visit(be201_tx, ap_busy_logged));
       if (inflight > 0 || (!uq.empty() && !uq_held) || !agg.wait.empty() || agg_queued() > 0) busy = true;
       {
         const uint64_t t_end = now_us(), d = t_end - loop_mark;

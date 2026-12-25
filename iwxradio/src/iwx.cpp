@@ -1837,14 +1837,7 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx) {
           !_bz_rx_delba.record(p.addr, static_cast<uint8_t>(1u << t)))
         _log("Bz: RX DELBA queue full, notice dropped");
       if (!err) {
-        if (!notify_rx) {
-          // Frames polled during REMOVE still carry the old BAID. Deliver
-          // them as for a closed session even if ADD reuses it for another TID.
-          for (auto &d : _deferred_rx)
-            if (d.raw && ((d.reorder_data & IWX_RX_MPDU_REORDER_BAID_MASK) >>
-                          IWX_RX_MPDU_REORDER_BAID_SHIFT) == p.baid[t])
-              d.raw = false;
-        }
+        retire_deferred_rx_baid(p.baid[t]);
         _reorder.close(p.baid[t]);
         if (late_listener()) {
           p.valid &= static_cast<uint8_t>(~(1u << t));
@@ -1905,10 +1898,9 @@ bool IwxDevice::bz_peer_recycle_tlc(unsigned slot) {
                std::to_string(sta) + ", tid " + std::to_string(t) + ", falling back to DELBA");
           continue;
         }
-        p.baid[t] = baid;
-        p.token[t] = saved.token[t];
-        p.ssn[t] = rx.ssn[t];
-        p.window[t] = rx.window[t];
+        // Firmware resumes at the live head. Duplicate requests still refer
+        // to the session originally negotiated with the peer.
+        be201::restore_rx_ba_identity(p, saved, t, baid);
         p.valid |= static_cast<uint8_t>(1u << t);
         _reorder.open(baid, rx.ssn[t], rx.window[t], RxReorder::kAwdlTimeoutUs);
       }
@@ -2168,6 +2160,22 @@ int IwxDevice::bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t
   return 0;
 }
 
+// REMOVE can poll frames from the old session. Deliver them without
+// reordering even if the next ADD immediately reuses the BAID.
+void IwxDevice::retire_deferred_rx_baid(uint32_t baid) {
+  be201::invalidate_deferred_baid(_deferred_rx, baid, IWX_RX_MPDU_REORDER_BAID_MASK,
+                                  IWX_RX_MPDU_REORDER_BAID_SHIFT);
+}
+
+bool IwxDevice::rx_ba_open_for_peer(const uint8_t peer[6]) const {
+  const auto open = [&](const auto &peers) {
+    for (const auto &p : peers)
+      if (p.used && p.valid && !std::memcmp(p.addr, peer, 6)) return true;
+    return false;
+  };
+  return mld_path() ? open(_bz_peers) : open(_legacy_peers);
+}
+
 int IwxDevice::bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id) {
   iwx_rx_baid_cfg_cmd cmd{};
   cmd.action = htole32(IWX_RX_BAID_ACTION_REMOVE);
@@ -2322,6 +2330,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
         nic_unlock();
         return false;
       }
+      retire_deferred_rx_baid(p.baid[tid]);
       _reorder.close(p.baid[tid]);
       p.valid &= static_cast<uint8_t>(~(1u << tid));
     }
@@ -2383,6 +2392,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
     status = IWX_ADD_STA_SUCCESS;
     send_cmd_status(IWX_ADD_STA, &cmd, sizeof(cmd), &status);
+    retire_deferred_rx_baid(p.baid[tid]);
     _reorder.close(p.baid[tid]);
     p.baid[tid] = 0xff;
     p.valid &= static_cast<uint8_t>(~(1u << tid));
@@ -2467,6 +2477,7 @@ bool IwxDevice::legacy_peer_drop(unsigned slot, bool emit_delba) {
   }
   for (unsigned t = 0; t < 8; t++) {
     if (!((p.valid >> t) & 1)) continue;
+    retire_deferred_rx_baid(p.baid[t]);
     _reorder.close(p.baid[t]);
     if (emit_delba && _closed_rx_ba.size() < 32) {
       ClosedRxBa c{};
@@ -3061,6 +3072,7 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
         ok = false;
       } else {
         p.valid &= static_cast<uint8_t>(~(1u << tid));
+        retire_deferred_rx_baid(p.baid[tid]);
         closed[nclosed++] = p.baid[tid];
       }
     }
@@ -3092,6 +3104,7 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
       ok = false;
       continue;
     }
+    retire_deferred_rx_baid(p.baid[tid]);
     closed[nclosed++] = p.baid[tid];
     p.baid[tid] = 0xff;
     p.valid &= static_cast<uint8_t>(~(1u << tid));

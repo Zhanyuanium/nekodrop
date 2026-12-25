@@ -29,6 +29,10 @@ constexpr uint64_t kInputBurstUS = 600000;
 constexpr uint64_t kRxBacklogDrainUS = 300000;
 constexpr uint64_t kRxSmallMaxPerTick = 3;
 
+constexpr bool within_us(uint64_t now, uint64_t since, uint64_t limit) {
+  return since != 0 && now >= since && now - since < limit;
+}
+
 // The AP flushes buffered downlink packets when the station wakes up.
 // Suppress arrivals while paused and during the initial drain window, and cap
 // per-tick increments so a single-tick burst of background replies cannot trip
@@ -41,7 +45,7 @@ struct RxBacklogFilter {
       rx_small_suppressed = raw;
     } else {
       const uint64_t delta = raw - last_raw;
-      if (paused || (yield_resumed_us && now - yield_resumed_us < kRxBacklogDrainUS))
+      if (paused || within_us(now, yield_resumed_us, kRxBacklogDrainUS))
         rx_small_suppressed += delta;
       else if (delta > kRxSmallMaxPerTick)
         rx_small_suppressed += delta - kRxSmallMaxPerTick;
@@ -58,9 +62,6 @@ constexpr bool mute_awdl_during_visit(bool be201_tx, bool ap_busy) {
   return !be201_tx || ap_busy;
 }
 
-constexpr bool counts_for_bulk(bool be201_tx, size_t len) {
-  return len >= (be201_tx ? kBulkMinFrameBytes : 300u);
-}
 // Full-MTU upload/download segments (>= 1350 B) carry weight 2 so a 12-frame
 // initial TCP window claims AWDL priority immediately (~5-15 ms), while smaller
 // TLS/discovery bursts still need 24 frames >= 1000 B.
@@ -71,18 +72,13 @@ constexpr unsigned bulk_frame_weight(bool be201_tx, size_t len) {
 constexpr unsigned bulk_burst_threshold(bool be201_tx) {
   return be201_tx ? kBulkBurstFrames : 8u;
 }
-constexpr uint64_t yield_frame_weight(bool be201_card, bool pm_yield, bool paused, bool tx, size_t len) {
-  (void)paused;
-  if (!be201_card) return tx && pm_yield ? 4 : 1;
-  return len >= kYieldMinFrameBytes ? 1 : 0;
+constexpr uint64_t yield_start_weight(bool be201_card, bool pm_yield, bool tx, size_t len) {
+  if (be201_card) return bulk_frame_weight(true, len);
+  return tx && pm_yield ? 4u : 1u;
 }
-
-// Require bulk-sized frames to start a pause (full-MTU segments count double so
-// inbound RX climbs onto AWDL before the peer's initial A-MPDU probe times out).
-// During a transfer only data-sized frames (>= 300 B) prolong liveness.
-constexpr uint64_t yield_count(bool be201_card, bool pm_yield, bool paused, bool tx, size_t len) {
-  if (be201_card && !paused) return bulk_frame_weight(true, len);
-  return yield_frame_weight(be201_card, pm_yield, paused, tx, len);
+constexpr uint64_t yield_keepalive_weight(bool be201_card, bool pm_yield, bool tx, size_t len) {
+  if (be201_card) return len >= kYieldMinFrameBytes ? 1u : 0u;
+  return tx && pm_yield ? 4u : 1u;
 }
 constexpr bool defer_yield_for_interactive(bool be201_tx, bool ap_busy, bool ba_grace) {
   return be201_tx && ap_busy && !ba_grace;
@@ -90,27 +86,103 @@ constexpr bool defer_yield_for_interactive(bool be201_tx, bool ap_busy, bool ba_
 
 constexpr uint64_t kPeerHoldUS = 1800000;
 constexpr bool peer_live(uint64_t last, uint64_t now) {
-  return last && now >= last && now - last < kPeerHoldUS;
+  return within_us(now, last, kPeerHoldUS);
 }
 
 // Bz retains BA sessions across transfers. Grant warmup once per active RX burst.
-struct RxBulkTrack {
-  uint64_t window_us = 0, live_us = 0;
-  unsigned frames = 0;
+class RxBulkTrack {
+  struct Entry {
+    bool used = false;
+    uint8_t mac[6]{};
+    uint64_t last_us = 0, window_us = 0, live_us = 0;
+    unsigned frames = 0;
+  } entries[4]{};
 
-  void note(uint64_t now, unsigned threshold = kBulkBurstFrames, unsigned weight = 1u) {
-    if (!weight) return;
-    if (peer_live(live_us, now)) { live_us = now; return; }
-    if (!window_us || now < window_us || now - window_us >= 1000000ull) {
-      window_us = now;
-      frames = 0;
+  Entry &slot(const uint8_t peer[6]) {
+    Entry *oldest = entries;
+    for (auto &e : entries) {
+      if (e.used && !std::memcmp(e.mac, peer, 6)) return e;
+      if (!e.used || (oldest->used && e.last_us < oldest->last_us)) oldest = &e;
     }
-    frames += weight;
-    if (frames >= threshold) live_us = now;
+    *oldest = {};
+    oldest->used = true;
+    std::memcpy(oldest->mac, peer, 6);
+    return *oldest;
   }
 
-  bool live(uint64_t now) const { return peer_live(live_us, now); }
+public:
+  void reset() { *this = {}; }
+
+  void note(const uint8_t peer[6], uint64_t now, unsigned threshold = kBulkBurstFrames, unsigned weight = 1u) {
+    if (!weight) return;
+    auto &e = slot(peer);
+    if (now < e.last_us) e.window_us = e.live_us = 0;
+    e.last_us = now;
+    if (peer_live(e.live_us, now)) {
+      e.live_us = now;
+      return;
+    }
+    if (!within_us(now, e.window_us, 1000000)) {
+      e.window_us = now;
+      e.frames = 0;
+    }
+    e.frames += weight;
+    if (e.frames >= threshold) e.live_us = now;
+  }
+
+  template<class HasBa>
+  bool any_live_with_ba(uint64_t now, HasBa has_ba) const {
+    for (const auto &e : entries)
+      if (e.used && peer_live(e.live_us, now) && has_ba(e.mac)) return true;
+    return false;
+  }
+  bool live_for(const uint8_t peer[6], uint64_t now) const {
+    return any_live_with_ba(now, [&](const uint8_t *mac) { return !std::memcmp(mac, peer, 6); });
+  }
+  bool live(uint64_t now) const {
+    return any_live_with_ba(now, [](const uint8_t *) { return true; });
+  }
 };
+
+struct ActivePeerTracker {
+  uint8_t active_peer[6]{}, burst_peer[6]{};
+  uint64_t active_us = 0, burst_window_us = 0;
+  unsigned burst_frames = 0;
+
+  void reset() { *this = {}; }
+  const uint8_t *active(uint64_t now) const {
+    return peer_live(active_us, now) ? active_peer : nullptr;
+  }
+  bool note(const uint8_t peer[6], uint64_t now, bool be201_tx, unsigned weight) {
+    if (now < active_us || now < burst_window_us) reset();
+    if (!weight) return active(now) && !std::memcmp(active_peer, peer, 6);
+    // Legacy cards can refresh the previous owner with a single data frame.
+    if (active_us && (!be201_tx || active(now)) && !std::memcmp(active_peer, peer, 6)) {
+      active_us = now;
+      return true;
+    }
+    if (!within_us(now, burst_window_us, be201_tx ? 1000000 : 500000) ||
+        std::memcmp(burst_peer, peer, 6)) {
+      std::memcpy(burst_peer, peer, 6);
+      burst_window_us = now;
+      burst_frames = 0;
+    }
+    burst_frames += weight;
+    if (burst_frames < bulk_burst_threshold(be201_tx) || active(now)) return false;
+    std::memcpy(active_peer, peer, 6);
+    active_us = now;
+    return true;
+  }
+};
+
+inline const uint8_t *select_active_xfer_peer(bool be201_tx, bool agg_agreed, const uint8_t agg_peer[6],
+                                              bool agg_has_queued, uint64_t agg_tx_ts, uint64_t agg_confirmed_us,
+                                              const ActivePeerTracker &tracker, uint64_t now) {
+  if (agg_agreed && (be201_tx ? peer_live(agg_confirmed_us, now)
+                             : agg_has_queued || peer_live(agg_tx_ts, now)))
+    return agg_peer;
+  return tracker.active(now);
+}
 
 constexpr uint64_t rx_ba_warmup_start(uint64_t start, bool live, bool paused, bool open, uint64_t now) {
   if (!live && !paused) return 0;
@@ -133,6 +205,70 @@ struct RxBaSnapshot {
   bool needs_station() const { return restorable != 0; }
   // Include agreements whose host reorder state was already missing.
   uint8_t lost_tids(uint8_t live) const { return static_cast<uint8_t>(original & ~live); }
+};
+
+template<class Peer>
+void restore_rx_ba_identity(Peer &p, const Peer &saved, unsigned t, uint32_t baid) {
+  p.baid[t] = baid;
+  p.token[t] = saved.token[t];
+  p.ssn[t] = saved.ssn[t];
+  p.window[t] = saved.window[t];
+}
+
+template<class Queue>
+unsigned invalidate_deferred_baid(Queue &deferred, uint32_t baid, uint32_t mask, unsigned shift) {
+  unsigned n = 0;
+  for (auto &d : deferred) {
+    if (d.raw && ((d.reorder_data & mask) >> shift) == baid) {
+      d.raw = false;
+      ++n;
+    }
+  }
+  return n;
+}
+
+// Reserve space for teardown even when ADDBA fills its entire budget.
+template<class AddbaReq>
+class BaRxEventQueue {
+public:
+  static constexpr unsigned kMaxAddba = 16, kMaxDelba = 16, kCapacity = kMaxAddba + kMaxDelba;
+  struct Event {
+    bool is_delba = false;
+    AddbaReq addba{};
+    uint8_t delba_peer[6]{};
+    uint8_t delba_tid = 0;
+  };
+
+  bool push_addba(const AddbaReq &req) {
+    if (addba_count == kMaxAddba) return false;
+    events[(head + size()) % kCapacity] = Event{false, req};
+    ++addba_count;
+    return true;
+  }
+  bool push_delba(const uint8_t peer[6], uint8_t tid) {
+    if (delba_count == kMaxDelba) return false;
+    auto &ev = events[(head + size()) % kCapacity];
+    ev.is_delba = true;
+    std::memcpy(ev.delba_peer, peer, 6);
+    ev.delba_tid = tid;
+    ++delba_count;
+    return true;
+  }
+  bool pop(Event &out) {
+    if (empty()) return false;
+    out = events[head];
+    head = (head + 1) % kCapacity;
+    if (out.is_delba) --delba_count;
+    else --addba_count;
+    return true;
+  }
+  void clear() { head = addba_count = delba_count = 0; }
+  bool empty() const { return size() == 0; }
+  unsigned size() const { return addba_count + delba_count; }
+
+private:
+  Event events[kCapacity]{};
+  unsigned head = 0, addba_count = 0, delba_count = 0;
 };
 
 // Device-thread only. One tick can process 16 ADDBAs plus the four

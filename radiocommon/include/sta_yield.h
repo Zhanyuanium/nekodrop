@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <utility>
@@ -126,12 +127,18 @@ public:
   /* `frames`: running count of AWDL unicast data frames; `eligible`: the
    * station is up on a channel other than AWDL's. Call every ~100 ms. */
   Action tick(uint64_t now, uint64_t frames, bool eligible) {
-    if (!_hist.empty() && (now < _hist.back().first || frames < _hist.back().second)) {
+    return tick(now, frames, frames, eligible);
+  }
+
+  Action tick(uint64_t now, uint64_t start_frames, uint64_t keepalive_frames, bool eligible) {
+    if (!_hist.empty() && (now < _hist.back().t || start_frames < _hist.back().start ||
+                           keepalive_frames < _hist.back().keep)) {
       _hist.clear();
-      _visit_until = since = 0;
+      _visit_until = since = _start_floor_us = 0;
     }
-    _hist.emplace_back(now, frames);
-    while (_hist.size() > 2 && now - _hist[1].first >= idle_us) _hist.pop_front();
+    _hist.push_back({now, start_frames, keepalive_frames});
+    const auto history = (std::max)(idle_us, kBusyWindowUS);
+    while (_hist.size() > 1 && now - _hist.front().t > history) _hist.pop_front();
     why = Why::None;
     if (!eligible) {
       if (!paused) return Action::None;
@@ -139,7 +146,7 @@ public:
       return toggle(now, false);
     }
     if (paused) {
-      if (now - since >= idle_us && frames - since_window(now, idle_us) < kIdleFrames) {
+      if (now - since >= idle_us && keepalive_frames - since_keep_window(now, idle_us) < kIdleFrames) {
         why = Why::Idle;
         return toggle(now, false);
       }
@@ -151,7 +158,7 @@ public:
       return Action::None;
     }
     if (now < _visit_until || (since && now - since < min_back_us)) return Action::None;
-    if (frames - since_window(now, kBusyWindowUS) >= busy_frames) {
+    if (start_frames - since_start_window(now, kBusyWindowUS) >= busy_frames) {
       why = Why::Busy;
       return toggle(now, true);
     }
@@ -170,7 +177,7 @@ public:
     if (!paused) return;
     paused = false;
     pauses--;
-    since = now;
+    since = _start_floor_us = now;
   }
 
   /* radio_main holds pauses (30 s and 120 s) unless --sta-yield-short: a
@@ -178,6 +185,7 @@ public:
   uint64_t idle_us = kIdleWindowUS, max_pause_us = kMaxPauseUS;
   uint64_t visit_us = kVisitUS, min_back_us = kMinBackUS;
   uint64_t busy_frames = kBusyFrames;
+  bool fresh_start_after_resume = false;
   bool paused = false;
   uint64_t since = 0; /* last change */
   Why why = Why::None;
@@ -187,18 +195,26 @@ private:
   Action toggle(uint64_t now, bool pause) {
     if (paused && !pause) paused_us += now - since;
     if (pause) pauses++;
+    else _start_floor_us = now;
     paused = pause;
     since = now;
     return pause ? Action::Pause : Action::Resume;
   }
-  /* The count at the oldest sample within `window` of now. */
-  uint64_t since_window(uint64_t now, uint64_t window) const {
+  uint64_t since_start_window(uint64_t now, uint64_t window) const {
+    uint64_t cutoff = now > window ? now - window : 0;
+    if (fresh_start_after_resume && _start_floor_us > cutoff) cutoff = _start_floor_us;
     for (const auto &s : _hist)
-      if (now - s.first <= window) return s.second;
-    return _hist.back().second;
+      if (s.t >= cutoff) return s.start;
+    return _hist.back().start;
   }
-  std::deque<std::pair<uint64_t, uint64_t>> _hist;
-  uint64_t _visit_until = 0;
+  uint64_t since_keep_window(uint64_t now, uint64_t window) const {
+    for (const auto &s : _hist)
+      if (now - s.t <= window) return s.keep;
+    return _hist.back().keep;
+  }
+  struct Sample { uint64_t t, start, keep; };
+  std::deque<Sample> _hist;
+  uint64_t _visit_until = 0, _start_floor_us = 0;
 };
 
 inline const char *why_name(Why w) {

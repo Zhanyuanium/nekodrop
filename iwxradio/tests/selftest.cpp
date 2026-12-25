@@ -1245,26 +1245,134 @@ int main(int argc, char **argv) {
       using be201::rx_ba_warmup_start;
       CHECK(rx_ba_warmup_start(0, true, false, true, 100) == 100 &&
             rx_ba_warmup_start(100, true, false, true, 200) == 100 &&
-            rx_ba_warmup_start(100, false, true, true, 300) == 100 &&
-            rx_ba_warmup_start(100, false, false, true, 400) == 0 &&
+            rx_ba_warmup_start(100, false, true, false, 300) == 100 &&
+            rx_ba_warmup_start(100, false, false, false, 400) == 0 &&
             rx_ba_warmup_start(0, true, false, true, 500) == 500,
             "retained BA warms once per transfer across repeated ADDBA and pauses");
+      struct Agreement {
+        uint32_t baid[8]{};
+        uint8_t token[8]{};
+        uint16_t ssn[8]{}, window[8]{};
+      } saved, restored;
+      saved.baid[2] = 3;
+      saved.token[2] = 7;
+      saved.ssn[2] = 4094;
+      saved.window[2] = 64;
+      RxReorder reorder([](const RxFrame &) {});
+      reorder.open(3, saved.ssn[2], 32);
+      reorder.release(3, 4095);
+      reorder.release(3, 0);
+      uint16_t head = 99, window = 0;
+      CHECK(reorder.session_state(3, head, window) && head == 0 && window == 32,
+            "live RX reorder state wraps past 4095 before TLC recycle");
+      reorder.close(3);
+      be201::restore_rx_ba_identity(restored, saved, 2, 5);
+      reorder.open(5, head, window);
+      CHECK(restored.baid[2] == 5 && reorder.session_state(5, head, window) && !head && window == 32 &&
+            be201::rx_ba_params_match(restored.token[2], restored.ssn[2], restored.window[2], 7, 4094, 64),
+            "TLC recycle resumes at live head but recognizes original negotiated ADDBA");
+
+      struct Deferred { bool raw; uint32_t reorder_data; };
+      std::deque<Deferred> frames = {{true, 0x83000001}, {true, 0x04000000}, {false, 0x03000002},
+                                     {true, 0x03000003}};
+      const auto retire = [&] { return be201::invalidate_deferred_baid(frames, 3, 0x7f000000, 24); };
+      CHECK(retire() == 2 && !frames[0].raw && frames[1].raw && !frames[2].raw && !frames[3].raw &&
+            frames[2].reorder_data == 0x03000002 && retire() == 0,
+            "BAID replacement retires only matching raw frames including flagged descriptors");
+      frames.push_back({true, 0x03000004});
+      CHECK(retire() == 1 && !frames.back().raw && frames[1].raw,
+            "DELBA after ADDBA reuse retires only the new generation");
+    }
+    {
+      using namespace be201;
+      const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
+      const auto has_ba = [&](const uint8_t *mac) { return !std::memcmp(mac, a, 6); };
+      RxBulkTrack rx;
+      ActivePeerTracker tracker;
+      const unsigned mtu = bulk_frame_weight(true, 1480);
+      for (unsigned i = 1; i <= 6; ++i) {
+        rx.note(a, i, 24, mtu);
+        rx.note(b, i, 24, mtu);
+      }
+      CHECK(!rx.live(6), "two peers cannot pool six full-MTU frames each");
+      for (unsigned i = 7; i <= 12; ++i) rx.note(b, i, 24, mtu);
+      CHECK(rx.live_for(b, 12) && !rx.live_for(a, 12) && !rx.any_live_with_ba(12, has_ba),
+            "retained BA on A does not warm bulk RX from B");
+      for (unsigned i = 13; i <= 18; ++i) rx.note(a, i, 24, mtu);
+      const bool warm = rx.any_live_with_ba(18, has_ba);
+      CHECK(warm && rx_ba_warmup_start(0, warm, false, warm, 18) == 18,
+            "twelve full-MTU frames from the BA owner enable warmup");
+      for (uint8_t i = 3; i <= 5; ++i) {
+        uint8_t mac[6] = {2, i};
+        rx.note(mac, 20 + i);
+      }
+      CHECK(rx.live_for(a, 25) && !rx.live_for(b, 25), "fifth RX peer evicts least recently used slot");
+      tracker.note(a, 25, true, 24);
+      tracker.note(b, 26, true, 23);
+      rx.note(b, 26, 24, 23);
+      tracker.reset();
+      rx.reset();
+      rx.note(b, 27);
+      CHECK(!tracker.active(27) && !tracker.note(b, 27, true, 1) && !rx.live(27),
+            "listener or MAC reset clears ownership, live RX peers and partial bursts");
+
+      const auto owner = [&](uint64_t now, uint64_t confirmed) {
+        return select_active_xfer_peer(true, true, a, true, now, confirmed, tracker, now);
+      };
+      bool idle = true;
+      for (unsigned i = 1; i <= 100; ++i) {
+        tracker.note(a, i * 1000, true, bulk_frame_weight(true, 60));
+        idle &= !owner(i * 1000, 0);
+      }
+      CHECK(idle, "retained TX BA with queued ACKs never claims the transfer");
+      for (unsigned i = 1; i <= 12; ++i) tracker.note(b, 100000 + i, true, mtu);
+      bool isolated = true;
+      for (uint64_t t = 200000; t <= 4200000; t += 1000000) {
+        isolated &= !tracker.note(a, t, true, bulk_frame_weight(true, 1200));
+        const auto *peer = owner(t, 0);
+        isolated &= t < 1900012 ? (peer && !std::memcmp(peer, b, 6)) : !peer;
+      }
+      CHECK(isolated, "one large frame per second cannot take ownership from B or idle");
+      uint64_t confirmed = 0;
+      for (unsigned i = 1; i <= 12; ++i)
+        if (tracker.note(a, 6000000 + i, true, mtu)) confirmed = 6000000 + i;
+      CHECK(confirmed == 6000012 && owner(confirmed, confirmed) == a &&
+            !owner(confirmed + kPeerHoldUS, confirmed), "confirmed full-MTU TX burst owns BA until hold expires");
+      CHECK(!tracker.active(10) && !tracker.note(a, 10, true, mtu) && !tracker.active(confirmed) &&
+            !owner(10, confirmed), "clock rollback invalidates TX ownership and burst history");
+      CHECK(select_active_xfer_peer(false, true, a, true, 0, 0, tracker, 100) == a &&
+            select_active_xfer_peer(false, true, a, false, 90, 0, tracker, 100) == a &&
+            !select_active_xfer_peer(false, false, a, true, 90, 0, tracker, 100),
+            "legacy aggregate ownership still follows queued or recent TX on agreed BA");
+      rx.note(a, 100, 24, 24);
+      const bool future = rx.live(90);
+      rx.note(a, 90);
+      CHECK(!future && !rx.live(100), "clock rollback discards future RX bulk state");
+      RxBacklogFilter filter;
+      filter.yield_resumed_us = 100;
+      CHECK(!within_us(99, 100, 10) && !within_us(10, 0, 20) && within_us(109, 100, 10) &&
+            !within_us(110, 100, 10) && filter.sample(99, false, 2) == 2 &&
+            filter.sample(100, false, 4) == 2 && filter.sample(100 + kRxBacklogDrainUS, false, 6) == 4,
+            "elapsed windows exclude rollback, unset timestamps and exact expiration");
+    }
+    {
+      const uint8_t rx_mac[6] = {2};
       be201::RxBulkTrack rx_bulk;
       for (unsigned i = 0; i + 1 < be201::kBulkBurstFrames; ++i)
-        rx_bulk.note(100000 + i * 1000);
+        rx_bulk.note(rx_mac, 100000 + i * 1000);
       CHECK(!rx_bulk.live(125000), "small RX handshake bursts do not trigger RX BA warmup");
-      rx_bulk.note(125000);
+      rx_bulk.note(rx_mac, 125000);
       CHECK(rx_bulk.live(125000) && rx_bulk.live(125000 + be201::kPeerHoldUS - 1),
             "24 large RX frames activate RX BA warmup");
-      rx_bulk.note(125000 + be201::kPeerHoldUS - 1);
+      rx_bulk.note(rx_mac, 125000 + be201::kPeerHoldUS - 1);
       CHECK(rx_bulk.live(125000 + be201::kPeerHoldUS) &&
             !rx_bulk.live(125000 + 2 * be201::kPeerHoldUS),
             "RX bulk liveness renews while active and expires after idle hold");
       be201::RxBulkTrack full_mtu_rx;
       for (unsigned i = 0; i < 11; ++i)
-        full_mtu_rx.note(100000 + i * 500, be201::kBulkBurstFrames, be201::bulk_frame_weight(true, 1480));
+        full_mtu_rx.note(rx_mac, 100000 + i * 500, be201::kBulkBurstFrames, be201::bulk_frame_weight(true, 1480));
       CHECK(!full_mtu_rx.live(106000), "11 full-MTU RX frames stay just below bulk activation");
-      full_mtu_rx.note(106000, be201::kBulkBurstFrames, be201::bulk_frame_weight(true, 1480));
+      full_mtu_rx.note(rx_mac, 106000, be201::kBulkBurstFrames, be201::bulk_frame_weight(true, 1480));
       CHECK(full_mtu_rx.live(106000), "12 full-MTU RX frames activate RX BA warmup immediately");
       CHECK(be201::rx_ba_params_match(7, 100, 64, 7, 100, 64) &&
             !be201::rx_ba_params_match(7, 100, 64, 8, 100, 64) &&
@@ -1287,44 +1395,58 @@ int main(int argc, char **argv) {
     }
     {
       using sta_yield::Action;
-      CHECK(!be201::counts_for_bulk(true, 999) && be201::counts_for_bulk(true, 1000) &&
-            be201::bulk_frame_weight(true, 999) == 0 && be201::bulk_frame_weight(true, 1000) == 1 &&
+      CHECK(be201::bulk_frame_weight(true, 999) == 0 && be201::bulk_frame_weight(true, 1000) == 1 &&
             be201::bulk_frame_weight(true, 1349) == 1 && be201::bulk_frame_weight(true, 1350) == 2 &&
             be201::bulk_burst_threshold(true) == 24 && be201::kYieldStartFrames == 24 &&
-            !be201::counts_for_bulk(false, 299) && be201::counts_for_bulk(false, 300) &&
+            be201::bulk_frame_weight(false, 299) == 0 &&
             be201::bulk_frame_weight(false, 300) == 1 &&
             be201::bulk_burst_threshold(false) == 8, "bulk thresholds isolate BE201 TX aggregation");
-      CHECK(be201::yield_count(false, true, false, true, 60) == 4 &&
-            be201::yield_count(false, true, true, false, 60) == 1 &&
-            be201::yield_count(false, false, false, true, 60) == 1 &&
+      CHECK(be201::yield_start_weight(true, true, false, 400) == 0 &&
+            be201::yield_keepalive_weight(true, true, false, 400) == 1 &&
+            be201::yield_start_weight(true, true, true, 1350) == 2 &&
+            be201::yield_keepalive_weight(true, true, true, 1350) == 1 &&
+            be201::yield_keepalive_weight(true, true, true, 299) == 0,
+            "BE201 counts keepalives independently of weighted start traffic");
+      CHECK(be201::yield_start_weight(false, true, true, 60) == 4 &&
+            be201::yield_keepalive_weight(false, true, false, 60) == 1 &&
+            be201::yield_start_weight(false, false, true, 60) == 1 &&
             sta_yield::Controller{}.busy_frames == 8, "other cards retain original PM weights and threshold");
       sta_yield::Controller y;
       y.busy_frames = be201::kYieldStartFrames;
       y.idle_us = 1500000;
-      uint64_t frames = 0, t = 100000;
-      auto tick = [&](bool eligible = true) {
+      y.fresh_start_after_resume = true;
+      uint64_t start = 0, keep = 0, t = 100000;
+      const auto note = [&](bool tx, size_t len) {
+        start += be201::yield_start_weight(true, true, tx, len);
+        keep += be201::yield_keepalive_weight(true, true, tx, len);
+      };
+      const auto tick = [&] {
         t += be201::kYieldTickUS;
-        return y.tick(t, frames, eligible);
+        return y.tick(t, start, keep, true);
       };
       tick();
-      for (unsigned i = 0; i < 75; ++i)
-        frames += be201::yield_count(true, true, false, true, i < 2 ? 80 : 999);
-      CHECK(!frames && tick() == Action::None, "discovery and small TLS frames never start PM yield");
-      for (unsigned i = 0; i + 1 < be201::kYieldStartFrames; ++i)
-        frames += be201::yield_count(true, true, false, i % 2 == 0, 1000);
+      for (unsigned i = 0; i < 75; ++i) note(true, i < 2 ? 80 : 999);
+      CHECK(!start && keep == 73 && tick() == Action::None, "discovery and small TLS frames never start PM yield");
+      for (unsigned i = 0; i + 1 < be201::kYieldStartFrames; ++i) note(i % 2 == 0, 1000);
       CHECK(tick() == Action::None, "23 large frames fall short of a BE201 transfer");
-      frames += be201::yield_count(true, true, false, false, 1000);
+      note(false, 1000);
       CHECK(tick() == Action::Pause, "24 large frames in either direction start PM yield");
-      frames += be201::yield_count(true, true, true, true, 60);
-      CHECK(frames == be201::kYieldStartFrames && y.tick(t + y.idle_us, frames, true) == Action::Resume &&
-            y.why == sta_yield::Why::Idle, "tiny control frames cannot prolong a quiet pause");
-      CHECK(be201::yield_count(true, true, true, false, be201::kYieldMinFrameBytes) == 1,
+      for (unsigned i = 0; i < 30; ++i) note(false, 400);
+      t += y.idle_us;
+      CHECK(start == be201::kYieldStartFrames && y.tick(t, start, keep, true) == Action::None,
+            "400 B keepalives maintain a pause without adding start weight");
+      note(true, 60);
+      t += y.idle_us;
+      CHECK(y.tick(t, start, keep, true) == Action::Resume && y.why == sta_yield::Why::Idle,
+            "tiny control frames cannot prolong a quiet pause");
+      CHECK(be201::yield_keepalive_weight(true, true, false, be201::kYieldMinFrameBytes) == 1,
             "data-sized frames maintain liveness while paused");
     }
     {
       using sta_yield::Action;
       sta_yield::Controller y;
       y.busy_frames = be201::kYieldStartFrames;
+      y.fresh_start_after_resume = true;
       y.max_pause_us = be201::kInputBurstUS;
       y.min_back_us = y.visit_us = sta_yield::kApBusyVisitUS;
       y.tick(100000, 0, true);
@@ -1499,6 +1621,68 @@ int main(int argc, char **argv) {
             !queued[1].superseded && queued[2].tx.abandon &&
             queued[3].superseded && queued[3].tx.slot == 7 && !queued[3].tx.finished(),
             "Bz recipient DELBA replaces stale retries, keeps in-flight slots and leaves other peers alone");
+      queued.clear();
+      const auto respond = [&](uint16_t status) {
+        awdl::build_addba_response(acceptance, request, pc, 11, false, status);
+        be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), request.tid);
+      };
+      request.token = 4;
+      request.ssn = 4095;
+      respond(0);
+      queued.front().tx.slot = 5;
+      request.ssn = 0;
+      respond(awdl::kAddbaDeclined);
+      CHECK(!std::memcmp(acceptance + 4, request.peer, 6) && !std::memcmp(d + 4, request.peer, 6) &&
+            queued[1].superseded && queued[1].tx.slot == 5 && !queued[1].tx.abandon &&
+            queued[0].frame[27] == awdl::kAddbaDeclined && queued[0].tx.ready(0),
+            "same token with new SSN and failed replacement supersedes in-flight acceptance with decline");
+      respond(0);
+      CHECK(queued[1].tx.abandon && queued.front().tx.ready(0), "success supersedes a pending decline");
+      be201::cancel_rx_ba(queued, request.peer, request.tid);
+      respond(0);
+      CHECK(queued[1].tx.abandon && queued[0].tx.ready(0) && queued.back().tx.slot == 5,
+            "ADDBA DELBA ADDBA leaves only the newest acceptance eligible");
+      be201::cancel_rx_ba(queued, request.peer, request.tid);
+      CHECK(queued[0].tx.abandon && queued.back().superseded, "passive channel cancels stale retries without a reply");
+
+      be201::BaRxEventQueue<awdl::AddbaRequest> events;
+      decltype(events)::Event ev{};
+      events.push_addba(request);
+      events.push_delba(request.peer, 6);
+      ++request.token;
+      events.push_addba(request);
+      CHECK(events.pop(ev) && !ev.is_delba && ev.addba.token == 4 &&
+            events.pop(ev) && ev.is_delba && ev.delba_tid == 6 && !std::memcmp(ev.delba_peer, phone, 6) &&
+            events.pop(ev) && !ev.is_delba && ev.addba.token == 5 && !events.pop(ev),
+            "mixed BA events preserve arrival order");
+      static_assert(events.kMaxAddba + 4 == pending.capacity);
+      bool accepted = true;
+      for (uint8_t i = 0; i < 4; ++i) {
+        uint8_t mac[6] = {2, 0, 0, 0, 0, i};
+        accepted &= pending.record(mac, 1);
+      }
+      for (uint8_t i = 4; i < 20; ++i) {
+        request.peer[5] = i;
+        accepted &= events.push_addba(request);
+      }
+      accepted &= !events.push_addba(request);
+      for (uint8_t i = 0; i < 16; ++i) accepted &= events.push_delba(phone, i % 8);
+      CHECK(accepted && !events.push_delba(phone, 0) && events.size() == 32,
+            "full ADDBA budget still admits 16 DELBAs across ring wrap");
+      for (uint8_t i = 4; i < 20; ++i) {
+        accepted &= events.pop(ev) && !ev.is_delba && ev.addba.peer[5] == i;
+        accepted &= pending.record(ev.addba.peer, 1);
+      }
+      notices = 0;
+      pending.drain(peers, [&](const uint8_t *, uint8_t) { ++notices; });
+      CHECK(accepted && notices == 20 && events.push_addba(request) && !events.push_delba(phone, 0),
+            "four existing stations plus worst-case ADDBA eviction fit all 20 teardown notices");
+      for (uint8_t i = 0; i < 16; ++i)
+        accepted &= events.pop(ev) && ev.is_delba && ev.delba_tid == i % 8;
+      CHECK(accepted && events.size() == 1 && events.push_delba(phone, 0), "pop restores only the matching budget");
+      events.clear();
+      CHECK(events.empty() && !events.pop(ev) && events.push_delba(phone, 2) && events.push_addba(request),
+            "listener reset clears BA event queue and both budgets");
       CHECK(!awdl::ba_tx_session_idle(true, 0, 0, 1000000, 500000, 9000000), "BA session kept during a bulk send");
       CHECK(!awdl::ba_tx_session_idle(false, 3, 0, 1000000, 500000, 9000000), "BA session kept while frames wait");
       CHECK(!awdl::ba_tx_session_idle(false, 0, 1, 1000000, 500000, 9000000), "BA session kept while frames are queued");
