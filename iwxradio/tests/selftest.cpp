@@ -406,7 +406,7 @@ int main(int argc, char **argv) {
         c.pnvm != "iwlwifi-bz-b0-hr-b0.pnvm")
       std::printf("FAIL AX203 (8086:7740) transport parameters, PNVM or tested flag\n"), failures++;
     const CardInfo be201_card = cards::select(0xA840, 0x460, 0x00112000);
-    if (!be201_card.known || be201_card.ax210 != c.ax210 || be201_card.bz != c.bz ||
+    if (!be201_card.known || be201_card.be200_shared_tx || be201_card.ax210 != c.ax210 || be201_card.bz != c.bz ||
         be201_card.integrated != c.integrated || be201_card.xtal_latency != c.xtal_latency ||
         be201_card.ltr_delay != c.ltr_delay || be201_card.low_latency_xtal != c.low_latency_xtal ||
         be201_card.imr != c.imr || !be201_card.pnvm.empty() || be201_card.tested ||
@@ -1220,18 +1220,28 @@ int main(int argc, char **argv) {
       auto rx = [&](uint64_t t, bool paused, uint64_t raw) {
         return watch.tick(t, filter.sample(t, paused, raw));
       };
-      CHECK(!rx(25000, false, 0) && rx(50000, false, 8), "unpaused downlink triggers on the eighth frame");
-      CHECK(!rx(4550000, true, 11), "input hold expires during PM yield");
+      CHECK(!rx(25000, false, 0) && !rx(50000, false, 12),
+            "single-tick downlink burst is capped and does not trip interactive mode");
+      CHECK(!rx(75000, false, 15) && rx(100000, false, 17),
+            "sustained multi-tick downlink input triggers on the eighth effective frame");
+      CHECK(!rx(4550000, true, 20), "input hold expires during PM yield");
       constexpr uint64_t resume = 4575000;
       filter.yield_resumed_us = resume;
-      CHECK(!rx(resume, false, 11) && !rx(resume + 125000, false, 20) &&
-            !rx(resume + 249999, false, 20) && filter.rx_small_suppressed == 12,
-            "pause and AP backlog do not trigger downlink input");
-      for (unsigned i = 0; i < 8; ++i)
-        CHECK(rx(resume + 250000 + i * 16667, false, 21 + i) == (i == 7),
-              "60 Hz downlink triggers within the same visit after drain");
-      CHECK(!rx(resume + 400000, false, 1) && rx(resume + 425000, false, 9),
+      CHECK(!rx(resume, false, 20) && !rx(resume + 150000, false, 29) &&
+            !rx(resume + 299999, false, 29),
+            "pause and AP backlog drain window do not trigger downlink input");
+      CHECK(!rx(resume + 300000, false, 45),
+            "post-drain single-tick reply spike is capped and does not trip interactive mode");
+      for (unsigned i = 0; i < 6; ++i)
+        CHECK(rx(resume + 325000 + i * 25000, false, 46 + i) == (i >= 4),
+              "sustained 60 Hz downlink triggers within the same visit after drain");
+      CHECK(!rx(resume + 3600000, false, 1) && !rx(resume + 3625000, false, 4) &&
+            !rx(resume + 3650000, false, 7) && rx(resume + 3675000, false, 9),
             "downlink counter reset rebases the suppressed offset");
+      CHECK(!be201::mute_awdl_during_visit(true, false) &&
+            be201::mute_awdl_during_visit(true, true) &&
+            be201::mute_awdl_during_visit(false, false),
+            "quiet BE201 TX-agg visits keep AWDL flowing while interactive/fallback visits mute");
       using be201::rx_ba_warmup_start;
       CHECK(rx_ba_warmup_start(0, true, false, true, 100) == 100 &&
             rx_ba_warmup_start(100, true, false, true, 200) == 100 &&

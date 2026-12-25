@@ -658,8 +658,8 @@ int main(int argc, char **argv) {
       uint8_t token = 0x5a;
       unsigned asks = 0, resume_failures = 0, stalls = 0, wh_stalls = 0;
       uint16_t peer_window = awdl::kBaWindowMax;
-      uint64_t ask_started_us = 0, last_ask_us = 0, rest_until_us = 0, last_peer_us = 0, last_agg_us = 0, retry_us = 0,
-               agreed_us = 0;
+      uint64_t ask_started_us = 0, last_ask_us = 0, rest_until_us = 0, last_peer_us = 0, last_agg_us = 0,
+               last_bulk_us = 0, retry_us = 0, agreed_us = 0;
       bool answered = false, refused = false, delba = false, direct = false;
       std::deque<std::vector<uint8_t>> wait; /* frames for the peer, in order, for the aggregate queue */
       awdl_sched::PeerSchedule sched{};
@@ -692,9 +692,10 @@ int main(int argc, char **argv) {
       else return 0u;
     };
     const auto active_xfer_peer = [&](uint64_t t) -> const uint8_t * {
+      const uint64_t tx_ts = be201_tx ? agg.last_bulk_us : agg.last_agg_us;
       if (agg.on && agg.step == Agg::Agreed &&
           (!agg.wait.empty() || agg_queued() > 0 ||
-           (agg.last_agg_us && t >= agg.last_agg_us && t - agg.last_agg_us < 1800000ull)))
+           (tx_ts && t >= tx_ts && t - tx_ts < 1800000ull)))
         return agg.peer;
       if (be201::peer_live(active_awdl_peer_us, t))
         return active_awdl_peer;
@@ -1320,7 +1321,9 @@ int main(int argc, char **argv) {
           continue;
         }
         if (inflight >= kTxWindow) break;
-        if (pm_yield && yield.visiting(now) && f.data) continue;
+        if (pm_yield && yield.visiting(now) && f.data &&
+            (!be201_card || be201::mute_awdl_during_visit(be201_tx, ap_busy_logged)))
+          continue;
         if (gate_closed && f.data && f.frame.size() >= 10 &&
             std::memcmp(f.frame.data() + 4, agg.sched_peer, 6) == 0)
           continue;
@@ -1603,16 +1606,21 @@ int main(int argc, char **argv) {
               const bool to_peer = agg.step != Agg::Off && std::memcmp(frame + 4, agg.peer, 6) == 0;
               if (to_peer && (!be201_tx || len >= 1200)) agg.last_peer_us = t;
               /* One path, in order, for the peer while its aggregate queue
-               * holds or waits for frames (upstream's awdlCoexOrder). */
+               * holds or waits for frames (upstream's awdlCoexOrder). On BE201
+               * retained sessions, keep tiny RX TCP ACKs from latching via_agg
+               * forever once the TX bulk burst has drained. */
               via_agg = to_peer && agg.step == Agg::Agreed && agg_ready() &&
                         (agg.bulk.bulk || len >= 1200 || !agg.wait.empty() || agg_queued() > 0 ||
-                         (agg.last_agg_us && t - agg.last_agg_us < 500000));
+                         (be201_tx ? (agg.last_bulk_us && t - agg.last_bulk_us < 200000)
+                                   : (agg.last_agg_us && t - agg.last_agg_us < 500000)));
             }
             if (via_agg) {
               if (agg.wait.size() >= kQueueLimit) agg.dropped++;
               else {
+                const uint64_t t_agg = now_us();
+                if (len >= 1200) agg.last_bulk_us = t_agg;
                 agg.wait.emplace_back(frame, frame + len);
-                if (data && be201::counts_for_bulk(be201_tx, len)) note_bulk_peer(frame + 4, now_us());
+                if (data && be201::counts_for_bulk(be201_tx, len)) note_bulk_peer(frame + 4, t_agg);
               }
             } else if (uq.size() >= kQueueLimit) uq_dropped++;
             else {
@@ -1926,6 +1934,7 @@ int main(int argc, char **argv) {
             std::memcpy(agg.peer, agg.dest, 6);
             if (be201_tx) {
               agg.last_agg_us = 0;
+              agg.last_bulk_us = 0;
               if (std::memcmp(agg.sched_peer, agg.peer, 6)) {
                 agg.have_sched_peer = false;
                 agg.sched_rx_us = 0;
@@ -2047,8 +2056,9 @@ int main(int argc, char **argv) {
           if (be200_shared && a.notifs != agg.agree_notifs) agg.stalls = agg.wh_stalls = 0;
           /* Pause the peer's queue while its schedule has it away (upstream's
            * awdlCoexBaPauseStep): only while aggregate frames move or wait. */
+          const uint64_t move_ts = be201_tx ? agg.last_bulk_us : agg.last_agg_us;
           const bool moving = agg.peer_bulk.note(t, static_cast<uint32_t>(dev.agg_stats().frames)) || agg.bulk.bulk ||
-                              (agg.last_agg_us && t - agg.last_agg_us < 500000);
+                              (move_ts && t - move_ts < 500000);
           const bool have_peer_sched = agg.have_sched_peer && std::memcmp(agg.sched_peer, agg.peer, 6) == 0;
           const bool active_flow = moving || dev.agg_queued() > 0 || !agg.wait.empty();
           const bool want = active_flow && have_peer_sched && agg.sched.shouldPause(t);
@@ -2074,7 +2084,7 @@ int main(int argc, char **argv) {
               (agg.peer_window < awdl::kBaWindowMax && agg.peer_window < hw_cap) ? agg.peer_window : hw_cap;
           const unsigned agg_cap = nd_agg_depth(limit,
               have_peer_sched ? agg.sched.remainingHereUS(t) : UINT64_MAX,
-              agg.stalls, opt.fixed_rate ? 0u : ladder.probation);
+              agg.stalls, (opt.fixed_rate || be201_tx) ? 0u : ladder.probation);
           bool agg_sent = false;
           std::vector<uint8_t> qos;
           const TxRate agg_r = data_rate();
@@ -2083,7 +2093,10 @@ int main(int argc, char **argv) {
            * session. They wait here, as `uq` does for single frames (#744). */
           const bool visit_hold = be200_shared && yield.visiting(t);
           while (agg.step == Agg::Agreed && !agg.wait.empty() && !agg.pause.paused && !draining && !visit_hold &&
-                 !(be201_card && pm_yield && yield.visiting(t)) && dev.agg_queued() < agg_cap) {
+                 !(be201_card && pm_yield && yield.visiting(t) &&
+                   be201::mute_awdl_during_visit(be201_tx, ap_busy_logged)) &&
+                 dev.agg_queued() < agg_cap) {
+            const bool bulk_frame = agg.wait.front().size() >= 1200;
             if (!awdl::build_qos_data(agg.wait.front().data(), agg.wait.front().size(), 0, dev.agg_seq(), qos)) {
               uq.push_back({std::move(agg.wait.front()), TxRate{}, true});
               agg.wait.pop_front();
@@ -2092,6 +2105,7 @@ int main(int argc, char **argv) {
             if (agg_transmit(qos, agg_r) < 0) break;
             agg.wait.pop_front();
             agg.last_agg_us = t;
+            if (bulk_frame) agg.last_bulk_us = t;
             agg_sent = true;
           }
           if (agg_sent) dev.kick_agg(); /* one doorbell for the whole A-MPDU batch */
@@ -2226,12 +2240,13 @@ int main(int argc, char **argv) {
           if (ap_share || be201_interactive) {
             const bool down = ap_share ? ap_watch.tick(t, sta->rx_bytes())
                                        : ap_watch.tick(t, sta->rx_unicast_bytes());
+            bool tx_in = false, rx_in = false;
             if (ap_share) {
               interactive = click_watch.tick(t, sta->tx_offered_bytes());
             } else {
-              const bool tx_in = input_watch.tick(t, input_frames);
+              tx_in = input_watch.tick(t, input_frames);
               const auto effective_rx_small = rx_backlog.sample(t, yield.paused, sta->rx_small_data_frames());
-              const bool rx_in = rx_input_watch.tick(t, effective_rx_small);
+              rx_in = rx_input_watch.tick(t, effective_rx_small);
               interactive = tx_in || rx_in;
             }
             if (be200_shared && !agg.bulk.bulk) interactive = false;
@@ -2241,7 +2256,9 @@ int main(int argc, char **argv) {
               if (!ap_busy)
                 log_line("station: the access point is quiet; back to 4.5 s AWDL bursts");
               else if (be201_tx)
-                log_line("station: BE201 Wi-Fi active; firmware dynamic airtime sharing after BA warmup");
+                log_line(std::string("station: BE201 Wi-Fi active (") +
+                         (down ? "down" : tx_in && rx_in ? "tx+rx" : tx_in ? "tx" : "rx") +
+                         "); firmware dynamic airtime sharing after BA warmup");
               else if (be201_interactive)
                 log_line(down ? "station: BE201 downlink active; 600 ms AWDL bursts / 100 ms Wi-Fi visits"
                               : "station: Windows is sending; short AWDL bursts (BE201 600 ms / 100 ms Wi-Fi visits)");
