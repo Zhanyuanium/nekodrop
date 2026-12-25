@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <intrin.h>
+#include <iterator>
 
 #include "iwxreg.h"
 #include "iwx_channel.h"
@@ -2161,8 +2162,6 @@ int IwxDevice::bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t
   return 0;
 }
 
-// REMOVE can poll frames from the old session. Deliver them without
-// reordering even if the next ADD immediately reuses the BAID.
 void IwxDevice::open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window, uint64_t timeout_us) {
   // Old-session RX can arrive during the ADD wait, even after a local close.
   retire_deferred_rx_baid(baid);
@@ -2170,8 +2169,50 @@ void IwxDevice::open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window, ui
 }
 
 void IwxDevice::close_rx_reorder(uint32_t baid) {
-  retire_deferred_rx_baid(baid);
-  _reorder.close(baid);
+  // Replay REMOVE-time RX through the old window before flushing its holes.
+  // Capture all output so callbacks cannot mutate the queue during the scan.
+  std::vector<DeferredRx> flushed;
+  size_t insert_pos = _deferred_rx.size();
+  {
+    struct ResetSink {
+      std::vector<DeferredRx> *&sink;
+      ~ResetSink() { sink = nullptr; }
+    } reset{_flush_sink};
+    _flush_sink = &flushed;
+    for (size_t i = 0; i < _deferred_rx.size(); ++i) {
+      auto &d = _deferred_rx[i];
+      if (d.cancelled) continue;
+      if (d.release && d.release_baid == baid) {
+        insert_pos = std::min(insert_pos, i);
+        _reorder.release(baid, d.release_nssn);
+        d.release = false;
+      } else if (d.raw && ((d.reorder_data & IWX_RX_MPDU_REORDER_BAID_MASK) >>
+                           IWX_RX_MPDU_REORDER_BAID_SHIFT) == baid) {
+        insert_pos = std::min(insert_pos, i);
+        d.meta.data = d.frame.data();
+        d.meta.len = d.frame.size();
+        if (!_reorder.frame(d.meta, d.reorder_data, d.amsdu, d.last_subframe, now_us()))
+          flushed.push_back({std::move(d.frame), d.meta});
+        d.raw = false;
+      } else {
+        continue;
+      }
+      d.cancelled = true;
+    }
+    _reorder.close(baid);
+  }
+  if (flushed.empty()) return;
+  if (_cmd_depth == 0 && _rx_batch_depth == 0 && !_delivering_deferred && _nic_locks == 0 &&
+      _deferred_rx.empty()) {
+    for (auto &d : flushed) {
+      d.meta.data = d.frame.data();
+      d.meta.len = d.frame.size();
+      if (_on_rx) _on_rx(d.meta);
+    }
+  } else {
+    _deferred_rx.insert(_deferred_rx.begin() + insert_pos, std::make_move_iterator(flushed.begin()),
+                        std::make_move_iterator(flushed.end()));
+  }
 }
 
 void IwxDevice::retire_deferred_rx_baid(uint32_t baid) {
@@ -3074,8 +3115,6 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
     if (tid >= 8 || !((_ba_tids >> tid) & 1)) return true;
     if (!nic_lock()) return false;
     bool ok = true;
-    uint32_t closed[8];
-    unsigned nclosed = 0;
     for (unsigned i = 0; i < kBzPeers; i++) {
       BzPeer &p = _bz_peers[i];
       if (!p.used || !((p.valid >> tid) & 1)) continue;
@@ -3084,21 +3123,17 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
         ok = false;
       } else {
         be201::close_rx_ba_tid(p, tid);
-        retire_deferred_rx_baid(p.baid[tid]);
-        closed[nclosed++] = p.baid[tid];
+        close_rx_reorder(p.baid[tid]);
       }
     }
     bz_recount_ba_tids();
     nic_unlock();
-    /* Held frames out before the BAID can be handed to another session. */
-    for (unsigned i = 0; i < nclosed; i++) _reorder.close(closed[i]);
+    if (!_nic_locks && !_cmd_depth && !_rx_batch_depth && !_deferred_rx.empty()) deliver_deferred();
     return ok;
   }
   if (tid >= 8 || !((_ba_tids >> tid) & 1)) return true;
   if (!nic_lock()) return false;
   bool ok = true;
-  uint8_t closed[kLegacyBaPeers];
-  unsigned nclosed = 0;
   for (unsigned i = 0; i < kLegacyBaPeers; i++) {
     LegacyBaPeer &p = _legacy_peers[i];
     if (!p.used || !((p.valid >> tid) & 1)) continue;
@@ -3116,8 +3151,7 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
       ok = false;
       continue;
     }
-    retire_deferred_rx_baid(p.baid[tid]);
-    closed[nclosed++] = p.baid[tid];
+    close_rx_reorder(p.baid[tid]);
     p.baid[tid] = 0xff;
     be201::close_rx_ba_tid(p, tid);
     const bool holds_agg = (_agg_queue_enabled || _agg_active) && _agg_sta_id == sta_id;
@@ -3132,7 +3166,7 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
   }
   legacy_recount_ba();
   nic_unlock();
-  for (unsigned i = 0; i < nclosed; i++) _reorder.close(closed[i]);
+  if (!_nic_locks && !_cmd_depth && !_rx_batch_depth && !_deferred_rx.empty()) deliver_deferred();
   return ok;
 }
 
@@ -4741,6 +4775,10 @@ void IwxDevice::rx_in(const RxFrame &f, uint32_t reorder_data, bool amsdu, bool 
 }
 
 void IwxDevice::emit_rx(const RxFrame &f) {
+  if (_flush_sink) {
+    _flush_sink->push_back({std::vector<uint8_t>(f.data, f.data + f.len), f});
+    return;
+  }
   if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, _delivering_deferred, !_deferred_rx.empty())) {
     if (_deferred_rx.size() < 1024)
       _deferred_rx.push_back({std::vector<uint8_t>(f.data, f.data + f.len), f});
