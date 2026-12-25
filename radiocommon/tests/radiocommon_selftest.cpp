@@ -33,6 +33,36 @@ void test_sta_yield_dual_counters() {
     return y;
   };
 
+  auto rollback = start(4500000, 500000);
+  assert(rollback.tick(1000000, 32, 16, true) == Action::None);
+  assert(rollback.tick(2000000, 40, 20, true) == Action::None);
+  assert(rollback.tick(3000000, 48, 24, true) == Action::None);
+  assert(rollback.tick(2000000, 48, 24, true) == Action::None);
+  assert(rollback.paused && rollback.since == 2000000 && !rollback.paused_us);
+  auto older = rollback;
+  older.resumed(1999999);
+  assert(!older.paused && !older.paused_us);
+  assert(rollback.tick(8000000, 0, 0, true) == Action::None);
+  assert(rollback.paused && rollback.since == 8000000 && !rollback.paused_us);
+  rollback.resumed(8025000);
+  assert(rollback.paused_us == 25000);
+
+  auto refused = start(300000, 150000);
+  refused.refused(0);
+  assert(refused.tick(150000, 24, 12, true) == Action::None);
+  assert(refused.tick(175000, 48, 24, true) == Action::Pause);
+  refused.resumed(175000);
+  assert(refused.tick(325000, 48, 24, true) == Action::None);
+
+  sta_yield::Controller rotated;
+  rotated.fresh_start_after_resume = true;
+  rotated.busy_frames = 24;
+  assert(rotated.tick(100000, 0, 0, true) == Action::None);
+  assert(rotated.tick(125000, 22, 11, true) == Action::None);
+  rotated.reset_history(125000, 22, 11);
+  assert(rotated.tick(150000, 24, 12, true) == Action::None);
+  assert(rotated.tick(175000, 46, 23, true) == Action::Pause);
+
   auto y = start(4500000, 500000);
   // Sustained traffic, then 30 keepalive-only 400 B frames in the last 400 ms.
   for (unsigned i = 1; i <= 41; ++i)

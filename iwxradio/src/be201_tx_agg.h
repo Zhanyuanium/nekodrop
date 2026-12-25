@@ -25,12 +25,27 @@ constexpr size_t kYieldMinFrameBytes = 300;
 constexpr uint64_t kYieldTickUS = 25000;
 constexpr uint64_t kInteractiveHoldUS = 3000000;
 constexpr uint64_t kInputBurstFrames = 8;
-constexpr uint64_t kInputBurstUS = 600000;
+constexpr uint64_t kInputBurstUS = 300000;
+constexpr uint64_t kFallbackVisitUS = 150000;
+constexpr uint64_t kFallbackRxDrainUS = 25000;
 constexpr uint64_t kRxBacklogDrainUS = 300000;
 constexpr uint64_t kRxSmallMaxPerTick = 3;
 
 constexpr bool within_us(uint64_t now, uint64_t since, uint64_t limit) {
   return since != 0 && now >= since && now - since < limit;
+}
+
+constexpr bool route_via_agg(bool be201_tx, bool to_peer, bool agreed, bool agg_ready,
+                             bool legacy_bulk, size_t len, bool has_queued,
+                             uint64_t last_bulk_us, uint64_t last_agg_us, uint64_t now) {
+  if (!to_peer || !agreed || !agg_ready) return false;
+  if (be201_tx) return len >= 1200u || within_us(now, last_bulk_us, 200000);
+  return legacy_bulk || len >= 1200u || has_queued || within_us(now, last_agg_us, 500000);
+}
+
+constexpr bool agg_tx_flow_active(bool be201_tx, bool legacy_bulk, bool /*has_queued*/,
+                                  unsigned bulk_wait_count, uint64_t last_bulk_us, uint64_t now) {
+  return !be201_tx || legacy_bulk || bulk_wait_count || within_us(now, last_bulk_us, 500000);
 }
 
 // The AP flushes buffered downlink packets when the station wakes up.
@@ -40,12 +55,12 @@ constexpr bool within_us(uint64_t now, uint64_t since, uint64_t limit) {
 struct RxBacklogFilter {
   uint64_t last_raw = 0, rx_small_suppressed = 0, yield_resumed_us = 0;
 
-  uint64_t sample(uint64_t now, bool paused, uint64_t raw) {
+  uint64_t sample(uint64_t now, bool paused, uint64_t raw, uint64_t drain_us = kRxBacklogDrainUS) {
     if (raw < last_raw) {
       rx_small_suppressed = raw;
     } else {
       const uint64_t delta = raw - last_raw;
-      if (paused || within_us(now, yield_resumed_us, kRxBacklogDrainUS))
+      if (paused || within_us(now, yield_resumed_us, drain_us))
         rx_small_suppressed += delta;
       else if (delta > kRxSmallMaxPerTick)
         rx_small_suppressed += delta - kRxSmallMaxPerTick;
@@ -72,7 +87,7 @@ constexpr unsigned bulk_frame_weight(bool be201_tx, size_t len) {
 constexpr unsigned bulk_burst_threshold(bool be201_tx) {
   return be201_tx ? kBulkBurstFrames : 8u;
 }
-constexpr uint64_t yield_start_weight(bool be201_card, bool pm_yield, bool tx, size_t len) {
+constexpr unsigned yield_start_weight(bool be201_card, bool pm_yield, bool tx, size_t len) {
   if (be201_card) return bulk_frame_weight(true, len);
   return tx && pm_yield ? 4u : 1u;
 }
@@ -89,34 +104,71 @@ constexpr bool peer_live(uint64_t last, uint64_t now) {
   return within_us(now, last, kPeerHoldUS);
 }
 
+template<class Entry, size_t N>
+Entry &peer_slot(Entry (&entries)[N], const uint8_t peer[6]) {
+  Entry *oldest = entries;
+  for (auto &e : entries) {
+    if (e.used && !std::memcmp(e.mac, peer, 6)) return e;
+    if (!e.used || (oldest->used && e.last_us < oldest->last_us)) oldest = &e;
+  }
+  *oldest = {};
+  oldest->used = true;
+  std::memcpy(oldest->mac, peer, 6);
+  return *oldest;
+}
+
+// Publish a peer's entire qualifying burst on the first tick that can pause.
+class PeerYieldStarter {
+  struct Entry {
+    bool used = false;
+    uint8_t mac[6]{};
+    uint64_t window_us = 0, last_us = 0;
+    unsigned weight = 0;
+  } entries[4]{};
+  uint64_t floor_us = 0, total_start = 0;
+
+public:
+  void reset() { *this = {}; }
+  void reset_window(uint64_t now) {
+    floor_us = now;
+    for (auto &e : entries) {
+      e.window_us = 0;
+      e.weight = 0;
+    }
+  }
+  uint64_t note(const uint8_t peer[6], uint64_t now, unsigned w,
+                uint64_t window_us = 1000000, unsigned threshold = kBulkBurstFrames) {
+    if (!w) return total_start;
+    auto &e = peer_slot(entries, peer);
+    if (e.window_us < floor_us || !within_us(now, e.window_us, window_us)) {
+      e.window_us = now;
+      e.weight = 0;
+    }
+    const unsigned prev = e.weight;
+    e.weight += w;
+    e.last_us = now;
+    if (e.weight >= threshold) total_start += prev < threshold ? e.weight : w;
+    return total_start;
+  }
+  uint64_t count() const { return total_start; }
+};
+
 // Bz retains BA sessions across transfers. Grant warmup once per active RX burst.
 class RxBulkTrack {
   struct Entry {
     bool used = false;
     uint8_t mac[6]{};
-    uint64_t last_us = 0, window_us = 0, live_us = 0;
+    uint64_t last_us = 0, window_us = 0, live_us = 0, warmup_start_us = 0;
     unsigned frames = 0;
   } entries[4]{};
-
-  Entry &slot(const uint8_t peer[6]) {
-    Entry *oldest = entries;
-    for (auto &e : entries) {
-      if (e.used && !std::memcmp(e.mac, peer, 6)) return e;
-      if (!e.used || (oldest->used && e.last_us < oldest->last_us)) oldest = &e;
-    }
-    *oldest = {};
-    oldest->used = true;
-    std::memcpy(oldest->mac, peer, 6);
-    return *oldest;
-  }
 
 public:
   void reset() { *this = {}; }
 
   void note(const uint8_t peer[6], uint64_t now, unsigned threshold = kBulkBurstFrames, unsigned weight = 1u) {
     if (!weight) return;
-    auto &e = slot(peer);
-    if (now < e.last_us) e.window_us = e.live_us = 0;
+    auto &e = peer_slot(entries, peer);
+    if (now < e.last_us) e.window_us = e.live_us = e.warmup_start_us = 0;
     e.last_us = now;
     if (peer_live(e.live_us, now)) {
       e.live_us = now;
@@ -135,6 +187,20 @@ public:
     for (const auto &e : entries)
       if (e.used && peer_live(e.live_us, now) && has_ba(e.mac)) return true;
     return false;
+  }
+  template<class HasBa>
+  bool any_ba_grace(uint64_t now, bool paused, HasBa has_ba, uint64_t grace_us) {
+    bool grace = false;
+    for (auto &e : entries) {
+      if (!e.used) continue;
+      const bool live = peer_live(e.live_us, now);
+      if (!has_ba(e.mac) || (!live && !paused))
+        e.warmup_start_us = 0;
+      else if (live && !e.warmup_start_us)
+        e.warmup_start_us = now;
+      if (within_us(now, e.warmup_start_us, grace_us)) grace = true;
+    }
+    return grace;
   }
   bool live_for(const uint8_t peer[6], uint64_t now) const {
     return any_live_with_ba(now, [&](const uint8_t *mac) { return !std::memcmp(mac, peer, 6); });
@@ -184,9 +250,11 @@ inline const uint8_t *select_active_xfer_peer(bool be201_tx, bool agg_agreed, co
   return tracker.active(now);
 }
 
-constexpr uint64_t rx_ba_warmup_start(uint64_t start, bool live, bool paused, bool open, uint64_t now) {
-  if (!live && !paused) return 0;
-  return live && open && !start ? now : start;
+template<class Peers>
+bool closed_rx_ba_still_closed(const Peers &peers, const uint8_t peer[6], uint8_t tid) {
+  for (const auto &p : peers)
+    if (p.used && ((p.valid >> tid) & 1) && !std::memcmp(p.addr, peer, 6)) return false;
+  return true;
 }
 
 // PM yield leaves MAC 1's link active, so it still competes for airtime.

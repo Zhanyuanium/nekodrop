@@ -30,7 +30,9 @@ struct CardInfo {
    * AWDL listener's MAC 0 exists, so this card creates PHY 0 at start-up and
    * the rest of the listener after the station associates (docs/BE200.md §6). */
   bool late_listener = false;
-  bool be201_interactive_yield = false; /* short AWDL pauses on active Windows TX (#695) */
+  /* #695: detect interactive traffic in either direction. BE201 TX aggregation
+   * uses dynamic airtime sharing, with 300/150 ms AWDL/AP fallback otherwise. */
+  bool be201_interactive_yield = false;
   bool wait_for_awdl_address = false; /* BE200, and BE201 on Arrow Lake: see IwxDevice::set_address. */
   bool disable_sta_tx_agg = false; /* Keep station ADDBA off independently of the monitor rate. */
   /* Fixed-rate monitor queue only. Sc/WH c102 and Bz/FM c107 assert

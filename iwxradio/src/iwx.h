@@ -153,7 +153,6 @@ public:
   using AggStats = RadioAggStats;
   const AggStats &agg_stats() const { return _agg_stats; }
   bool rx_ba_open_for_peer(const uint8_t peer[6]) const;
-  bool any_rx_ba_open() const { return _ba_tids != 0; }
   bool rx_ba_open(unsigned tid) const { return tid < 8 && (_ba_tids >> tid) & 1; }
   /* Promiscuous receive on the listener on/off (off while a BA session is open). */
   bool set_promiscuous(bool on);
@@ -451,6 +450,7 @@ private:
   bool bz_agg_queue_drop();
   void bz_recount_ba_tids();
   int bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t window, uint32_t &baid);
+  void close_rx_reorder(uint32_t baid);
   void retire_deferred_rx_baid(uint32_t baid);
   int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
   int bz_session_protect(unsigned link_id, unsigned mac_id, uint32_t duration_tu);

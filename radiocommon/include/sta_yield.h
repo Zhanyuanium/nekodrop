@@ -125,7 +125,8 @@ enum class Why { None, Busy, Idle, Visit, Ineligible };
 class Controller {
 public:
   /* `frames`: running count of AWDL unicast data frames; `eligible`: the
-   * station is up on a channel other than AWDL's. Call every ~100 ms. */
+   * station is up on a channel other than AWDL's. Use one counter at ~100 ms
+   * or separate start and keepalive counters at 25 ms on BE201. */
   Action tick(uint64_t now, uint64_t frames, bool eligible) {
     return tick(now, frames, frames, eligible);
   }
@@ -133,10 +134,12 @@ public:
   Action tick(uint64_t now, uint64_t start_frames, uint64_t keepalive_frames, bool eligible) {
     if (!_hist.empty() && (now < _hist.back().t || start_frames < _hist.back().start ||
                            keepalive_frames < _hist.back().keep)) {
-      _hist.clear();
-      _visit_until = since = _start_floor_us = 0;
+      reset_history(now, start_frames, keepalive_frames);
+      if (!paused) since = 0;
+    } else {
+      _hist.push_back({now, start_frames, keepalive_frames});
     }
-    _hist.push_back({now, start_frames, keepalive_frames});
+    _last_start = start_frames;
     const auto history = (std::max)(idle_us, kBusyWindowUS);
     while (_hist.size() > 1 && now - _hist.front().t > history) _hist.pop_front();
     why = Why::None;
@@ -164,6 +167,16 @@ public:
     }
     return Action::None;
   }
+  void reset_history(uint64_t now, uint64_t start_frames, uint64_t keepalive_frames) {
+    _hist.clear();
+    _visit_until = 0;
+    _start_floor_us = now;
+    _start_floor_val = _last_start = start_frames;
+    _has_start_floor = fresh_start_after_resume;
+    _hist.push_back({now, start_frames, keepalive_frames});
+    if (paused) since = now;
+  }
+
   /* True while the station is back on the AP channel for a scheduled visit
    * window between pauses (so AWDL unicast TX can hold instead of failing). */
   bool visiting(uint64_t now) const { return !paused && now < _visit_until; }
@@ -177,7 +190,8 @@ public:
     if (!paused) return;
     paused = false;
     pauses--;
-    since = _start_floor_us = now;
+    since = now;
+    mark_start_floor(now);
   }
 
   /* radio_main holds pauses (30 s and 120 s) unless --sta-yield-short: a
@@ -192,20 +206,30 @@ public:
   uint64_t pauses = 0, paused_us = 0;
 
 private:
+  void mark_start_floor(uint64_t now) {
+    _start_floor_us = now;
+    _start_floor_val = _last_start;
+    _has_start_floor = true;
+  }
   Action toggle(uint64_t now, bool pause) {
-    if (paused && !pause) paused_us += now - since;
+    if (paused && !pause && now >= since) paused_us += now - since;
     if (pause) pauses++;
-    else _start_floor_us = now;
+    else mark_start_floor(now);
     paused = pause;
     since = now;
     return pause ? Action::Pause : Action::Resume;
   }
   uint64_t since_start_window(uint64_t now, uint64_t window) const {
     uint64_t cutoff = now > window ? now - window : 0;
-    if (fresh_start_after_resume && _start_floor_us > cutoff) cutoff = _start_floor_us;
-    for (const auto &s : _hist)
-      if (s.t >= cutoff) return s.start;
-    return _hist.back().start;
+    const bool fresh = fresh_start_after_resume && _has_start_floor;
+    if (fresh) cutoff = (std::max)(cutoff, _start_floor_us);
+    uint64_t base = _hist.back().start;
+    for (const auto &s : _hist) {
+      if (s.t < cutoff) continue;
+      base = s.start;
+      break;
+    }
+    return fresh ? (std::max)(base, _start_floor_val) : base;
   }
   uint64_t since_keep_window(uint64_t now, uint64_t window) const {
     for (const auto &s : _hist)
@@ -214,6 +238,8 @@ private:
   }
   struct Sample { uint64_t t, start, keep; };
   std::deque<Sample> _hist;
+  uint64_t _start_floor_val = 0, _last_start = 0;
+  bool _has_start_floor = false;
   uint64_t _visit_until = 0, _start_floor_us = 0;
 };
 
