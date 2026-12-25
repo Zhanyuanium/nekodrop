@@ -667,6 +667,10 @@ int main(int argc, char **argv) {
             "expired BE201 peer cannot reclaim low latency with a lone packet");
       {
         using be201::Priority;
+        CHECK(be201::ll_should_update(true, true, 1001, 1000), "priority changes bypass release retry delay");
+        CHECK(!be201::ll_should_update(false, false, 101000, 1000), "stable priority needs no retry");
+        CHECK(!be201::ll_should_update(false, true, 100999, 1000), "failed release throttled below 100 ms");
+        CHECK(be201::ll_should_update(false, true, 101000, 1000), "unchanged priority retries release at 100 ms");
         bool correct = true;
         for (unsigned state = 0; state < 256; ++state) {
           const bool txagg = (state & 1) != 0, associated = (state & 2) != 0;
@@ -1233,6 +1237,41 @@ int main(int argc, char **argv) {
             "one-way input bridges short gaps then releases the AP");
     }
     {
+      using namespace be201;
+      constexpr uint64_t start = 1000000;
+      for (bool paused : {false, true}) {
+        TxInputFilter spike;
+        sta_yield::ApWatch background(kInputBurstFrames, sta_yield::kClickWindowUS, kInteractiveHoldUS);
+        background.tick(start, 0);
+        const auto capped = spike.sample(start + kYieldTickUS, paused, 20);
+        CHECK(capped == 2 && !background.tick(start + kYieldTickUS, capped),
+              "one TX spike cannot claim airtime awake or paused");
+        CHECK(spike.sample(start + 50000, paused, 1) == 0 && spike.sample(start + 75000, paused, 3) == 2,
+              "TX counter wrap rebases suppression");
+
+        TxInputFilter input;
+        sta_yield::ApWatch watch(kInputBurstFrames, sta_yield::kClickWindowUS, kInteractiveHoldUS);
+        watch.tick(start, 0);
+        input.on_resume(start);
+        uint64_t raw = 0;
+        for (unsigned i = 1; i <= 17; ++i) {
+          const auto now = start + i * kYieldTickUS;
+          raw += 1 + i % 2;
+          if (!paused && i == 2) raw += 20;
+          const auto effective = input.sample(now, paused, raw);
+          if (paused) CHECK(effective == raw, "60 Hz TX input passes during a pause even after a short visit");
+          else if (i < 9) CHECK(!effective, "AP drain suppresses TX replies for 220 ms");
+          CHECK(watch.tick(now, effective) == (i >= (paused ? 5u : 13u)),
+                "60 Hz TX triggers at 125 ms paused or 325 ms after resume");
+        }
+      }
+      TxInputFilter fallback;
+      fallback.on_resume(start);
+      CHECK(!fallback.sample(start + 26000, false, 20, kFallbackRxDrainUS) &&
+            fallback.sample(start + 51000, false, 22, kFallbackRxDrainUS) == 2,
+            "fallback drops a late first sample then counts TX during the short visit");
+    }
+    {
       be201::RxBacklogFilter filter;
       sta_yield::ApWatch watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
       auto rx = [&](uint64_t t, bool paused, uint64_t raw) {
@@ -1240,21 +1279,22 @@ int main(int argc, char **argv) {
       };
       CHECK(!rx(25000, false, 0) && !rx(50000, false, 12),
             "single-tick downlink burst is capped and does not trip interactive mode");
-      CHECK(!rx(75000, false, 15) && rx(100000, false, 17),
+      CHECK(!rx(75000, false, 15) && rx(100000, false, 17) && rx(125000, false, 19),
             "sustained multi-tick downlink input triggers on the eighth effective frame");
       CHECK(!rx(4550000, true, 20), "input hold expires during PM yield");
       constexpr uint64_t resume = 4575000;
       filter.on_resume(resume);
       CHECK(!rx(resume, false, 20) && !rx(resume + 150000, false, 29) &&
-            !rx(resume + 299999, false, 29),
+            !rx(resume + 219999, false, 29),
             "pause and AP backlog drain window do not trigger downlink input");
-      CHECK(!rx(resume + 300000, false, 45),
+      CHECK(!rx(resume + 220000, false, 45),
             "post-drain single-tick reply spike is capped and does not trip interactive mode");
       for (unsigned i = 0; i < 6; ++i)
-        CHECK(rx(resume + 325000 + i * 25000, false, 46 + i) == (i >= 4),
+        CHECK(rx(resume + 245000 + i * 25000, false, 46 + i) == (i >= 5),
               "sustained 60 Hz downlink triggers within the same visit after drain");
       CHECK(!rx(resume + 3600000, false, 1) && !rx(resume + 3625000, false, 4) &&
-            !rx(resume + 3650000, false, 7) && rx(resume + 3675000, false, 9),
+            !rx(resume + 3650000, false, 7) && !rx(resume + 3675000, false, 9) &&
+            rx(resume + 3700000, false, 11),
             "downlink counter reset rebases the suppressed offset");
       CHECK(!be201::mute_awdl_during_visit(true, false) &&
             be201::mute_awdl_during_visit(true, true) &&
@@ -1486,7 +1526,1155 @@ int main(int argc, char **argv) {
     }
     {
       using namespace be201;
+      const uint8_t peer[6] = {2, 1}, other[6] = {2, 2};
+      TxDemand demand;
+      for (unsigned i = 1; i <= 25; ++i) {
+        const auto now = 1000000 + i * 1000;
+        const bool ready = demand.note(peer, 1200, now, kTxReenterFrames);
+        CHECK(ready == (i >= 8) && demand.note(other, 1500, now) == (i >= 24),
+              "retained demand takes eight frames while a new peer needs 24");
+        CHECK(route_via_agg(true, true, true, true, false, 1200, false, 0, 0, now, 0, ready) == (i >= 8),
+              "short Ask and Discover responses stay on the single-frame queue");
+        if (i < 8)
+          CHECK(!agg_tx_flow_active(0, 0, now), "idle agreement leaves RX ungated");
+      }
+      CHECK(demand.note(peer, 1200, 1101001, kTxReenterFrames) &&
+            !demand.note(peer, 1199, 1101002, kTxReenterFrames) && demand.existing(peer)->win.total == 25,
+            "only the oldest payload expires and small frames add no demand");
+      for (unsigned threshold : {8u, 24u}) {
+        TxDemand sliding;
+        CHECK(!sliding.note(peer, 1200, 0, threshold), "one initial payload");
+        for (unsigned i = 1; i <= threshold; ++i)
+          CHECK(sliding.note(peer, 1200, i <= threshold / 2 ? 95000 : 105000, threshold) == (i == threshold),
+                "a burst straddling 100 ms qualifies exactly at its threshold");
+        CHECK(!sliding.note(peer, 1200, 0, threshold), "backward clock resets demand");
+        for (unsigned i = 2; i <= threshold; ++i)
+          CHECK(sliding.note(peer, 1200, 100000, threshold) == (i == threshold),
+                "the 100 ms endpoint remains inclusive");
+      }
+      demand.failed(peer, 1200000);
+      for (unsigned i = 0; i < 8; ++i)
+        CHECK(!demand.note(peer, 1500, 3699999, kTxReenterFrames), "re-entry respects cooldown");
+      struct Entry {
+        std::vector<uint8_t> frame;
+        awdl::UnicastRetry tx{};
+        bool data = true;
+        uint64_t queued_us = 0;
+        bool ends_ba = false;
+        bool internal_mgmt = false, critical_delba = false, tx_addba = false, superseded = false;
+      };
+      Entry uq[4]{};
+      for (auto &f : uq) f.frame = {0, 0, 0, 0, 2, 1, 0, 0, 0, 0};
+      uq[0].data = false;
+      uq[1].frame[5] = 2;
+      uq[2].frame.resize(9);
+      uq[3].tx.slot = 1;
+      CHECK(uq_has_pending_peer_data(uq, peer), "in-flight prefix blocks aggregate submission");
+      uq[3].tx.acked = true;
+      CHECK(!uq_has_pending_peer_data(uq, peer), "finished, management, short and other peer frames do not block");
+      auto blocked = [&](const Entry &f, unsigned queued) {
+        return uq_blocked_by_agg(true, true, queued, peer, f.data, f.frame.data(), f.frame.size());
+      };
+      Entry single{uq[0].frame};
+      single.frame.resize(1200);
+      CHECK(blocked(single, 2) && blocked(single, 1) && !blocked(single, 0),
+            "after stop enters Off with a timed-out flush, only the final completion releases same-peer data");
+      CHECK(route_via_agg(true, true, true, true, false, 1200, false, 1000000, 0, 1490000, 0) &&
+            !route_via_agg(true, true, true, true, false, 1200, true, 1000000, 1490000, 1501000, 0) &&
+            blocked(single, 1) && !blocked(single, 0), "after hold expiry a single waits for the +490 ms aggregate");
+      CHECK(!blocked(uq[0], 1) && !blocked(uq[1], 1) && !blocked(uq[2], 1),
+            "management, other peers and short frames bypass queue 4");
+      std::deque<Entry> singles{uq[0], uq[0]};
+      std::deque<WaitFrame> wait;
+      unsigned count = 0;
+      demand = {};
+      for (uint8_t i = 1; i <= 10; ++i) {
+        auto frame = uq[0].frame;
+        frame.resize(1200);
+        frame[0] = i;
+        if (demand.note(peer, frame.size(), 1000000 + i, kTxReenterFrames)) {
+          wait.push_back({frame, 1000000u + i});
+          ++count;
+        } else singles.push_back({frame});
+      }
+      singles.push_back(uq[1]);
+      singles.push_back(uq[3]);
+      CHECK(count == 3, "DELBA interrupts re-entry with frames 8..10 waiting");
+      requeue_agg_wait(singles, wait, count, peer);
+      CHECK(!count && wait.empty() && singles.size() == 14 && !singles[0].data && !singles[1].data &&
+            singles[12].frame == uq[1].frame,
+            "DELBA keeps management priority and empties the aggregate backlog");
+      for (unsigned i = 1; i <= 10; ++i)
+        CHECK(singles[i + 1].frame[0] == i, "DELBA preserves frames 1..10 before unrelated and completed frames");
+      wait.push_back({{42}, 1000011});
+      requeue_agg_wait(singles, wait, count, other);
+      CHECK(singles[13].frame[0] == 42, "requeue follows only the selected peer's unfinished prefix");
+      wait.push_back({{43}, 1000012});
+      requeue_agg_wait(singles, wait, count, nullptr);
+      CHECK(singles[2].frame[0] == 43 && singles[2].queued_us == 1000012,
+            "legacy requeue retains timestamp and priority over data");
+      std::deque<Entry> idle{uq[0], uq[0], uq[1], uq[3]};
+      wait.push_back({uq[0].frame, 1000000});
+      wait.back().frame[0] = 44;
+      requeue_agg_wait(idle, wait, count, peer);
+      idle.push_back({uq[0].frame, {}, true, 1000100});
+      constexpr uint64_t hold = 2000000, now = 1000000 + hold;
+      CHECK(idle[2].queued_us == 1000000 && now - idle[2].queued_us >= hold &&
+            now - idle.back().queued_us < hold, "requeued ACK reaches the two-second peer gate before newer data");
+      CHECK(!idle[0].data && !idle[1].data && idle[2].frame[0] == 44 && idle[3].frame == uq[1].frame &&
+            wait.empty() && can_switch(kTxBurstHoldUS, 0, wait.size()),
+            "without a peer prefix the ACK tail follows management and precedes unrelated data");
+      single.frame[0] = 0x08;
+      {
+        Entry native = single;
+        auto &f = native.frame;
+        CHECK(!is_native_tid0_qos_data(f.data(), f.size()), "plain Data has no native TID");
+        f[0] = 0x88;
+        f[1] = 3;
+        f[24] = 6;
+        f[30] = 0x80;
+        CHECK(is_native_tid0_qos_data(f.data(), 32) && !is_native_tid0_qos_data(f.data(), 31),
+              "four-address QoS needs both control bytes after address 4");
+        f[1] = 0;
+        CHECK(!is_native_tid0_qos_data(f.data(), 26), "TID 6 is independent of TID 0");
+        f[24] = 0;
+        CHECK(is_native_tid0_qos_data(f.data(), 26) && !is_native_tid0_qos_data(f.data(), 25),
+              "three-address QoS uses the control at offset 24");
+
+        struct Session {
+          enum Step { Off, Asking, Agreed } step;
+          const uint8_t *peer;
+          std::deque<WaitFrame> wait;
+          unsigned bulk_wait_count;
+          bool answered = false;
+          unsigned asks = 0;
+          bool direct = false, delba = false, refused = false, addba_submitted = false;
+          uint64_t asks_total = 0, last_ask_us = 0;
+          uint64_t ask_started_us = 0, rest_until_us = 0;
+          uint8_t token = 0;
+        };
+        Session pending{Session::Off, peer, {}, 0};
+        std::deque<Entry> backlog{native};
+        TxDemand fresh;
+        TxActivity activity;
+        bool latched = false;
+        for (unsigned i = 1; i <= 24; ++i) {
+          backlog.push_back(single);
+          const auto now = 1000000u + i;
+          activity.note(now, fresh.note(peer, single.frame.size(), now), false, false, single.frame.size());
+        }
+        const auto tick = [&](uint64_t now) {
+          if (pending.step == Session::Off && activity.requested(now, false, latched) &&
+              setup_queue_ready(backlog, peer, latched)) {
+            latched = false;
+            pending.step = Session::Asking;
+          } else if (pending.step == Session::Asking && pending.answered) {
+            pending.step = Session::Agreed;
+          }
+        };
+        tick(1000024);
+        CHECK(latched && pending.step == Session::Off && !uq_has_pending_native_tid0(backlog, other),
+              "24 bulk frames cannot start ADDBA ahead of native TID 0 for this peer");
+        backlog.front().tx.slot = 1;
+        tick(2000000);
+        CHECK(pending.step == Session::Off, "in-flight native frame holds setup past the burst window");
+        backlog.front().tx.acked = true;
+        tick(2000001);
+        CHECK(pending.step == Session::Asking && !latched, "native completion releases the latched setup");
+        pending.answered = true;
+        tick(2000002);
+        CHECK(pending.step == Session::Agreed, "accepted ADDBA completes delayed setup");
+
+        pending.step = Session::Asking; // Accepted in poll(), before the next tick.
+        std::deque<Entry> full(kMgmtQueueReserve);
+        for (auto &e : full) { e.data = false; e.internal_mgmt = true; }
+        uint16_t seq = 0;
+        auto end = [&](bool = false) { return enqueue_tx_delba(full, peer, other, seq, 100); };
+        {
+          auto legacy = full;
+          uint16_t serial = 0;
+          CHECK(!mgmt_room(legacy) && legacy_setup_ready(legacy, peer) &&
+                enqueue_tx_delba(legacy, peer, other, serial, 100) &&
+                enqueue_tx_delba(legacy, peer, other, serial, 101) && serial == 1 &&
+                legacy.size() == kMgmtQueueReserve + 1 && !legacy_setup_ready(legacy, peer) &&
+                legacy_setup_ready(legacy, other), "legacy stop/stall reserves one teardown despite 64 ADDBAs");
+          auto &first = legacy.front();
+          bool initiator = false;
+          uint8_t tid = 1;
+          CHECK(first.tx.ready(102) && awdl::parse_delba(first.frame.data(), first.frame.size(), peer,
+                                                        &initiator, &tid) && initiator && tid == 0,
+                "first free slot sends the legacy originator DELBA");
+          first.tx.slot = 1;
+          CHECK(!legacy_setup_ready(legacy, peer), "in-flight legacy DELBA prevents premature re-setup");
+          first.tx.slot = -1;
+          first.tx.acked = true;
+          CHECK(legacy_setup_ready(legacy, peer) && retire_finished(legacy) == 1 && !mgmt_room(legacy),
+                "DELBA completion releases setup independently of normal capacity");
+          uint8_t addr[6] = {2};
+          for (size_t i = 0; i < kOriginatorDelbaLimit; ++i) {
+            addr[5] = static_cast<uint8_t>(i);
+            CHECK(legacy_setup_ready(legacy, addr) && enqueue_tx_delba(legacy, addr, other, serial, 103),
+                  "each legacy setup reserves its teardown");
+          }
+          addr[5] = 99;
+          CHECK(!legacy_setup_ready(legacy, addr) && !enqueue_tx_delba(legacy, addr, other, serial, 104),
+                "legacy setup stops before exhausting dedicated teardown capacity");
+        }
+        prepare_single(full, pending, f.data(), f.size(), [&](const char *) {
+          end_tx_agreement(full, pending, other, seq, 100, true);
+          CHECK(uq_has_pending_ends_ba(full, peer), "accepted Asking queues DELBA before stop");
+          pending.step = Session::Off;
+        });
+        CHECK(pending.step == Session::Off && !mgmt_room(full) && end() && seq == 1 &&
+              full.size() == kMgmtQueueReserve + 1 && full.front().ends_ba,
+              "critical teardown survives a full reserve and coalesces per peer");
+        full.push_back(native);
+        auto &tx = full.front().tx;
+        auto independent = native;
+        independent.frame[24] = 6;
+        auto bystander = native;
+        std::memcpy(bystander.frame.data() + 4, other, 6);
+        const auto held = [&] { return PendingOriginatorDelbas(full).native_waits_for_delba(full.back()); };
+        CHECK(held() && !PendingOriginatorDelbas(full).native_waits_for_delba(independent) && !PendingOriginatorDelbas(full).native_waits_for_delba(bystander),
+              "only same-peer native TID 0 waits for teardown");
+        tx.abandon = unsent_delba_expired(1000100, full.front().queued_us, tx.attempts);
+        CHECK(!held(), "unsent DELBA timeout releases native data");
+        tx = {};
+        tx.slot = 1;
+        tx.attempts = 1;
+        tx.first_us = 100;
+        CHECK(held(), "in-flight DELBA holds native data");
+        tx.slot = -1;
+        tx.next_us = 500;
+        CHECK(!tx.ready(200) && held(), "DELBA retry backoff holds native data");
+        tx.abandon = tx.expired(100 + awdl::kResendWindowUS);
+        CHECK(!held(), "retry expiry releases native data");
+        tx.abandon = false;
+        tx.acked = true;
+        CHECK(!held(), "DELBA completion releases native data");
+
+        {
+          std::deque<Entry> frames(4096, native);
+          for (size_t i = 0; i < frames.size(); ++i) {
+            frames[i].frame[8] = uint8_t(i >> 8);
+            frames[i].frame[9] = uint8_t(i);
+          }
+          struct CountedQueue {
+            const std::deque<Entry> &frames;
+            mutable size_t reads = 0;
+            size_t size() const { return frames.size(); }
+            const Entry &operator[](size_t i) const { ++reads; return frames[i]; }
+          } counted{frames};
+          const PendingOriginatorDelbas empty(counted);
+          CHECK(counted.reads == 1 && !empty.native_waits_for_delba(frames.front()),
+                "no DELBA stops at the first data frame");
+          Entry recipient{};
+          recipient.data = false;
+          recipient.internal_mgmt = recipient.critical_delba = true;
+          for (size_t i = 0; i < kCriticalDelbaLimit; ++i) insert_mgmt(frames, recipient);
+          for (size_t i = 0; i < kOriginatorDelbaLimit; ++i) {
+            const auto dest = frames[kCriticalDelbaLimit + i + i * 1024].frame;
+            CHECK(enqueue_tx_delba(frames, dest.data() + 4, other, seq, 100), "reserve originator DELBA");
+          }
+          auto &inflight = frames[kCriticalDelbaLimit].tx;
+          inflight.slot = 7;
+          inflight.attempts = 1;
+          counted.reads = 0;
+          const PendingOriginatorDelbas active(counted);
+          size_t muted = 0, waiting = 0, index = 0;
+          bool exact = true;
+          for (const auto &entry : frames) {
+            const bool visit = hold_for_visit_or_delba(true, true, active, entry);
+            const bool normal = hold_for_visit_or_delba(false, true, active, entry);
+            exact &= visit == entry.data && normal == (entry.data && index % 1024 == 0);
+            muted += visit;
+            waiting += normal;
+            if (entry.data) ++index;
+          }
+          CHECK(exact && muted == 4096 && waiting == 4 && counted.reads == kCriticalDelbaLimit + 4,
+                "4096 distinct native peers need one DELBA prefix scan and no queue rescans");
+          inflight.abandon = true;
+          CHECK(!active.native_waits_for_delba(frames[kCriticalDelbaLimit + 4]),
+                "slot reclamation releases a peer within the same pump");
+        }
+
+        const auto be201_stop = [&](Session session, bool expect, const char *reason) {
+          std::deque<Entry> queue;
+          uint8_t ask[awdl::kAddbaResponseLength];
+          awdl::build_addba_request(ask, peer, other, other, 1, 0, 64, 0, 1);
+          queue_tx_addba(queue, ask, sizeof(ask));
+          uint16_t serial = 0;
+          bool switching = true;
+          CHECK(end_tx_agreement(queue, session, other, serial, 100, true) &&
+                queue.size() == size_t(expect) && serial == unsigned(expect) &&
+                uq_has_pending_ends_ba(queue, peer) == expect &&
+                setup_queue_ready(queue, other, switching) == !expect, reason);
+        };
+        Session exiting{Session::Agreed, peer, {}, 0};
+        exiting.addba_submitted = true;
+        exiting.direct = true;
+        be201_stop(exiting, false, "BE201 direct stop cancels ADDBA without delaying peer switch");
+        exiting.direct = false;
+        be201_stop(exiting, true, "BE201 negotiated BA requires originator DELBA");
+        exiting.delba = true;
+        be201_stop(exiting, false, "peer DELBA needs no reply");
+        exiting = {Session::Asking, peer, {}, 0};
+        be201_stop(exiting, false, "timeout before first ADDBA submission skips DELBA");
+        exiting.addba_submitted = true;
+        be201_stop(exiting, false, "BE201 unanswered ADDBA skips DELBA even after submission");
+        exiting.answered = true;
+        be201_stop(exiting, true, "BE201 agg_enable failure after acceptance sends DELBA");
+        exiting.refused = true;
+        be201_stop(exiting, false, "explicit ADDBA refusal skips DELBA");
+
+        {
+          const auto legacy_stop = [&](Session state, bool expect, const char *reason) {
+            auto q = std::deque<Entry>(kMgmtQueueReserve);
+            for (auto &e : q) { e.data = false; e.internal_mgmt = true; }
+            uint16_t serial = 0;
+            bool initiator = false;
+            uint8_t tid = 1;
+            CHECK(end_tx_agreement(q, state, other, serial, 100, false) &&
+                  q.size() == kMgmtQueueReserve + expect && serial == unsigned(expect) &&
+                  (!expect || (q.front().ends_ba && !q.front().critical_delba &&
+                   awdl::parse_delba(q.front().frame.data(), q.front().frame.size(), peer, &initiator, &tid) &&
+                   initiator && tid == 0)), reason);
+          };
+          Session legacy{Session::Agreed, peer, {}, 0};
+          legacy_stop(legacy, true, "legacy ba_epoch change tears down established BA despite full normal reserve");
+          legacy.step = Session::Asking;
+          legacy.answered = true;
+          legacy_stop(legacy, true, "legacy agg_enable failure after acceptance sends originator DELBA");
+          legacy.answered = false;
+          legacy.asks = 3;
+          legacy_stop(legacy, false, "legacy queued asks alone do not establish BA");
+          legacy.refused = true;
+          legacy_stop(legacy, false, "legacy decline needs no DELBA");
+          legacy = {Session::Agreed, peer, {}, 0};
+          legacy.asks = 3;
+          legacy_stop(legacy, true, "legacy fifth resume failure tears down active BA");
+          legacy.delba = true;
+          legacy_stop(legacy, false, "legacy peer teardown needs no reply");
+
+          uint8_t ask[awdl::kAddbaResponseLength];
+          awdl::build_addba_request(ask, peer, other, other, 1, 0, 64, 0, 1);
+          std::deque<Entry> q;
+          Session interrupted{Session::Off, peer, {}, 0};
+          begin_tx_negotiation(interrupted, 100);
+          const auto old_token = interrupted.token;
+          queue_tx_addba(q, ask, sizeof(ask));
+          queue_tx_addba(q, ask, sizeof(ask));
+          q.front().tx.slot = 7;
+          q.front().tx.attempts = 1;
+          note_tx_addba(interrupted, q.front(), 110, false);
+          interrupted.delba = true;
+          CHECK(peer_delba_stops_tx(interrupted, false) && peer_delba_stops_tx(interrupted, true),
+                "peer DELBA stops Asking on legacy and BE201");
+          CHECK(end_tx_agreement(q, interrupted, other, seq, 120, false) && q.size() == 1 &&
+                q.front().tx_addba && q.front().superseded && q.front().tx.slot == 7,
+                "peer DELBA cancels queued and in-flight requests without a teardown reply");
+          reset_tx_negotiation(interrupted);
+          CHECK(interrupted.step == Session::Off && !interrupted.delba && !interrupted.addba_submitted,
+                "legacy stop clears peer teardown and submission state");
+          begin_tx_negotiation(interrupted, 130);
+          CHECK(interrupted.step == Session::Asking && interrupted.token != old_token && !interrupted.delba,
+                "legacy renegotiation starts with a fresh dialog token");
+          interrupted.addba_submitted = true;
+          CHECK(end_tx_agreement(q, interrupted, other, seq, 5000130, false) && uq_has_pending_ends_ba(q, peer),
+                "old peer DELBA cannot suppress teardown after a new unanswered request");
+          q.clear();
+
+          CHECK(!tx_queues_busy(false, false, true) && tx_queues_busy(true, false, true),
+                "unsent queues keep polling only when transmission is allowed");
+          CHECK(tx_queues_busy(false, true, false) && !tx_queues_busy(true, false, false),
+                "hardware completions keep polling even on passive channels");
+
+          for (bool be201_tx : {false, true}) {
+            Session session{Session::Off, peer, {}, 0};
+            session.token = 0xff;
+            begin_tx_negotiation(session, 100);
+            CHECK(session.token == 1, "ADDBA dialog token skips zero on wrap");
+            queue_tx_addba(q, ask, sizeof(ask));
+            if (!be201_tx) ++session.asks;
+            constexpr auto deadline = 100 + awdl::kBaTxAskTimeoutUS;
+            CHECK(ask_timeout(session, deadline - 1) == AskTimeout::Pending &&
+                  ask_timeout(session, deadline) == AskTimeout::Cancel,
+                  "unsubmitted ADDBA times out without peer cooldown");
+            CHECK(end_tx_agreement(q, session, other, seq, deadline, be201_tx) && q.empty(),
+                  "timeout cancels the unsent request without DELBA");
+            reset_tx_negotiation(session);
+            SlotOwnership slots;
+            uint64_t missing = 0, dropped = 0;
+            unsigned sent = 0;
+            auto pump = [&](uint64_t now, unsigned channel, uint32_t flags, bool heard) {
+              const bool allowed = radio::channel_allows_tx(channel, flags, heard, radio::iwx_capabilities());
+              return pump_unicast(q, slots, now, allowed, missing, dropped, [&](uint64_t t) {
+                for (auto &entry : q) {
+                  if (!entry.tx.ready(t)) continue;
+                  slots.submit(q, ++sent, &entry.tx, missing, dropped);
+                  ++entry.tx.attempts;
+                  entry.tx.first_us = entry.tx.sent_us = t;
+                  note_tx_addba(session, entry, t, be201_tx);
+                }
+                return true;
+              });
+            };
+            begin_tx_negotiation(session, 100);
+            queue_tx_addba(q, ask, sizeof(ask));
+            CHECK(pump(100, 36, radio::kChannelActiveFlag, false) && sent == 1 && session.addba_submitted,
+                  "active channel submits the first ADDBA");
+            CHECK(ask_timeout(session, deadline) == AskTimeout::Cooldown,
+                  "unanswered submitted ADDBA still triggers peer cooldown");
+            queue_tx_addba(q, ask, sizeof(ask));
+            q.push_back({.frame = {0xd0}, .data = false, .internal_mgmt = true}); // RX BA response
+            q.push_back(single);
+            pump(200, 52, 0, false);
+            CHECK(sent == 1, "passive switch blocks already queued data, ADDBA and RX BA response");
+            CHECK(end_tx_agreement(q, session, other, seq, 5000100, be201_tx), "timeout cancels outstanding ADDBA");
+            reset_tx_negotiation(session);
+            pump(5000100, 52, 0, false);
+            CHECK(sent == 1 && !slots.inflight() && missing == 1 && uq_has_pending_ends_ba(q, peer) == !be201_tx,
+                  "passive timeout reclaims the lost slot with DELBA pending only on legacy");
+            pump(6000100, 52, 0, false);
+            CHECK(sent == 1 && q.size() == 2 && !pending_delba(q) && legacy_setup_ready(q, peer),
+                  "unsent DELBA expires while passive and releases negotiation");
+            begin_tx_negotiation(session, 6000200);
+            queue_tx_addba(q, ask, sizeof(ask));
+            CHECK(pump(6000200, 52, 0, true) && sent == 4 && session.addba_submitted,
+                  "hearing a beacon resumes queued traffic and a fresh ADDBA");
+            q.clear();
+          }
+          for (bool submitted : {false, true}) {
+            Session asking{Session::Asking, peer, {}, 0};
+            queue_tx_addba(q, ask, sizeof(ask));
+            asking.asks = 1;
+            asking.asks_total = 1;
+            asking.last_ask_us = 100;
+            if (submitted) {
+              q.front().tx.slot = 7;
+              q.front().tx.attempts = 1;
+              note_tx_addba(asking, q.front(), 200, false);
+              q.front().tx.slot = -1;
+              q.front().tx.acked = true; // MAC ACK, but no ADDBA response.
+              retire_finished(q);
+            }
+            CHECK(asking.asks == 1 && asking.asks_total == 1 && asking.last_ask_us == 100,
+                  "legacy submission preserves enqueue count and retry interval");
+            CHECK(end_tx_agreement(q, asking, other, seq, 5000100, false) && q.size() == size_t(submitted) &&
+                  (!submitted || uq_has_pending_ends_ba(q, peer)),
+                  "legacy unanswered timeout sends DELBA only after hardware submission");
+            q.clear();
+          }
+          for (int i = 0; i < 3; ++i) queue_tx_addba(q, ask, sizeof(ask));
+          q[0].tx.slot = 7;
+          q[0].tx.attempts = q[1].tx.attempts = 1;
+          cancel_tx_addba(q); // Acceptance before an immediate stall.
+          CHECK(q.size() == 1 && q.front().superseded && q.front().tx.slot == 7,
+                "legacy acceptance cancels queued and retry requests while retaining slot ownership");
+          legacy.delba = false;
+          CHECK(end_tx_agreement(q, legacy, other, seq, 100, false) && q.size() == 2 && q.front().ends_ba,
+                "legacy stall sends DELBA ahead of superseded request");
+          q.front().tx.acked = true;
+          q.back().tx.slot = -1;
+          q.back().tx.abandon = q.back().superseded; // Late failed TX status.
+          retire_finished(q);
+          CHECK(q.empty(), "no stale legacy ADDBA can retry after DELBA completion");
+          queue_tx_addba(q, ask, sizeof(ask));
+          legacy.step = Session::Asking;
+          legacy.refused = true;
+          CHECK(end_tx_agreement(q, legacy, other, seq, 101, false) && q.empty(),
+                "legacy stop cancels unsent requests even when no DELBA is due");
+        }
+
+        auto native_case = [&](Session::Step step, unsigned asks, bool direct, bool expect_delba) {
+          Session session{step, peer, {}, 0, false, asks};
+          std::deque<Entry> queue;
+          session.direct = direct;
+          session.addba_submitted = asks != 0;
+          prepare_single(queue, session, f.data(), f.size(), [&](const char *) {
+            end_tx_agreement(queue, session, other, seq, 100, true);
+            CHECK(uq_has_pending_ends_ba(queue, peer) == expect_delba, "teardown precedes stop");
+            session.step = Session::Off;
+          });
+          queue.push_back(native);
+          CHECK(session.step == Session::Off && queue.size() == 1u + expect_delba &&
+                PendingOriginatorDelbas(queue).native_waits_for_delba(queue.back()) == expect_delba,
+                "BE201 native data waits only for negotiated BA teardown");
+        };
+        native_case(Session::Asking, 1, false, false);
+        native_case(Session::Agreed, 4, true, false);
+        native_case(Session::Agreed, 1, false, true);
+        native_case(Session::Asking, 0, false, false);
+
+        Session active{Session::Agreed, peer, {}, 0};
+        Entry qos_null = native;
+        qos_null.frame[0] = 0xc8;
+        std::deque<Entry> null_queue;
+        bool ended = false, deferred = false;
+        prepare_single(null_queue, active, qos_null.frame.data(), qos_null.frame.size(),
+                       [&](const char *) { ended = true; active.step = Session::Off; });
+        null_queue.push_back(qos_null);
+        CHECK(!is_native_tid0_qos_data(qos_null.frame.data(), qos_null.frame.size()) &&
+              !ended && active.step == Session::Agreed && setup_queue_ready(null_queue, peer, deferred) && !deferred,
+              "TID 0 QoS Null neither ends an agreement nor blocks a new one");
+
+        auto intake = [&](Session::Step step, uint8_t tid, bool same_peer) {
+          Session session{step, same_peer ? peer : other, {}, 2};
+          session.wait.push_back({single.frame, 101});
+          session.wait.push_back({single.frame, 102});
+          std::deque<Entry> queue;
+          f[24] = tid;
+          unsigned delbas = 0, stops = 0;
+          prepare_single(queue, session, f.data(), f.size(), [&](const char *) {
+            std::deque<Entry> notices;
+            end_tx_agreement(notices, session, other, seq, 100, true);
+            delbas = static_cast<unsigned>(notices.size());
+            CHECK(delbas == unsigned(step == Session::Agreed) && queue.empty(),
+                  "end negotiated BA before stopping and appending native data");
+            ++stops;
+            requeue_agg_wait(queue, session.wait, session.bulk_wait_count, session.peer);
+            session.step = Session::Off;
+          });
+          queue.push_back(native);
+          const bool teardown = same_peer && tid == 0;
+          CHECK(stops == unsigned(teardown) && delbas == unsigned(teardown && step == Session::Agreed) &&
+                session.step == (teardown ? Session::Off : step), "only same-peer TID 0 stops BA");
+          CHECK(queue.back().frame == f && (same_peer ?
+                queue.size() == 3 && queue[0].queued_us == 101 && queue[1].queued_us == 102 &&
+                session.wait.empty() && !session.bulk_wait_count && blocked(queue.back(), 1) && !blocked(queue.back(), 0)
+                : queue.size() == 1 && session.wait.size() == 2),
+                "native QoS follows same-peer backlog and hardware drain");
+        };
+        intake(Session::Agreed, 0, true);
+        intake(Session::Asking, 0, true);
+        intake(Session::Agreed, 6, true);
+        intake(Session::Agreed, 0, false);
+      }
+      auto check_single = [&](uint8_t flags, size_t len, uint8_t fragment = 0) {
+        Entry input = single;
+        input.frame.resize(len);
+        input.frame[1] = flags;
+        input.frame[22] = fragment;
+        const auto *frame = input.frame.data();
+        CHECK(valid_tx_frame(frame, len) && !can_aggregate_data(frame, len),
+              "unsupported QoS conversion leaves a valid single");
+        std::deque<Entry> queue;
+        wait.push_back({single.frame, 101});
+        count = 1;
+        before_single(queue, wait, count, peer, frame, len);
+        queue.push_back(input);
+        CHECK(wait.empty() && !count && queue.size() == 2 && queue[0].queued_us == 101 &&
+              queue[1].frame == input.frame, "single follows the older aggregate without blocking wait");
+      };
+      check_single(0x80, 24);
+      check_single(0x03, 30);
+      check_single(0x04, 100, 0);
+      check_single(0x04, 100, 1);
+      check_single(0, 100, 2);
+      check_single(0, 4095);
+      check_single(0, 4096);
+      auto largest = single.frame;
+      largest.resize(4094);
+      std::vector<uint8_t> qos;
+      CHECK(can_aggregate_data(largest.data(), largest.size()) &&
+            awdl::build_qos_data(largest.data(), largest.size(), 0, 0, qos) == 4096 &&
+            valid_tx_frame(qos.data(), qos.size()), "largest eligible Data fits after QoS conversion");
+      std::deque<Entry> fifo{uq[0], single, uq[1]};
+      wait.push_back({single.frame, 101});
+      single.frame[22] = 16;
+      wait.push_back({single.frame, 102});
+      count = 2;
+      single.frame[0] = 0x88;
+      before_single(fifo, wait, count, peer, single.frame.data(), single.frame.size());
+      fifo.push_back(single);
+      CHECK(wait.empty() && !count && fifo.size() == 6 && !fifo[0].data && fifo[1].queued_us == 0 &&
+            fifo[2].frame[0] == 0x08 && fifo[2].frame[22] == 0 && fifo[2].queued_us == 101 &&
+            fifo[3].frame[0] == 0x08 && fifo[3].frame[22] == 16 && fifo[3].queued_us == 102 &&
+            fifo[4].frame == uq[1].frame && fifo[5].frame[0] == 0x88,
+            "QoS Data follows the entire older aggregate backlog and existing singles");
+      for (auto i : {1, 2, 3, 5})
+        CHECK(blocked(fifo[i], 1) && !blocked(fifo[i], 0), "same-peer FIFO waits for hardware drain");
+
+      constexpr size_t limit = 4096;
+      TxAdmissionBatch admission;
+      fifo.clear();
+      unsigned dropped = 0;
+      bool bounded = true;
+      for (unsigned i = 0; i < 8192; ++i) {
+        const bool via_agg = (i / 24) % 2 == 0;
+        single.frame[0] = via_agg ? 0x08 : 0x88;
+        if (!admission.try_admit(true, fifo, wait.size(), via_agg, limit)) {
+          ++dropped;
+        } else if (via_agg) {
+          wait.push_back({single.frame, i});
+          ++count;
+        } else {
+          before_single(fifo, wait, count, peer, single.frame.data(), single.frame.size());
+          fifo.push_back(single);
+        }
+        bounded &= fifo.size() + wait.size() <= limit;
+      }
+      CHECK(bounded && dropped == limit && !wait.empty(), "stalled alternating Data/QoS batches share one limit");
+      requeue_agg_wait(fifo, wait, count, peer);
+      CHECK(fifo.size() == limit && wait.empty() && !count, "full backlog migrates without loss");
+      std::deque<Entry> wait_empty;
+      CHECK(admission.try_admit(false, fifo, 0, true, limit) && admission.try_admit(false, wait_empty, limit, false, limit),
+            "legacy admission checks only the selected queue");
+
+      std::deque<Entry> held{single};
+      for (size_t i = 0; i < kQueueLimit; ++i) held.emplace_back(uq[1]).tx.acked = true;
+      CHECK(TxAdmissionBatch{}.try_admit(true, held, 0, true, kQueueLimit) && held.size() == 1 &&
+            held.front().frame == single.frame, "held A cannot exhaust B's aggregate quota with 4096 completions");
+      held.push_back(uq[1]);
+      held.back().tx.abandon = true;
+      held.push_back(uq[3]);
+      CHECK(retire_finished(held) == 1 && held.size() == 2 && held.front().frame == single.frame &&
+            held.back().tx.slot == 1, "pump preserves the held head and a finished slot awaiting status");
+      held.clear();
+      for (size_t i = 0; i < kMgmtQueueReserve; ++i) held.emplace_back(uq[0]).internal_mgmt = true;
+      admission = {};
+      CHECK(!mgmt_room(held) && admission.try_admit(true, held, kQueueLimit - 1, true, kQueueLimit),
+            "64 internal frames leave room for the 4096th client frame");
+      held.push_back(single);
+      CHECK(!admission.try_admit(true, held, kQueueLimit - 1, true, kQueueLimit), "client quota still binds");
+
+      {
+        struct CountedRetry : awdl::UnicastRetry {
+          unsigned *visits;
+          bool finished() const { ++*visits; return awdl::UnicastRetry::finished(); }
+        };
+        struct Item {
+          CountedRetry tx{};
+          bool internal_mgmt = false, critical_delba = false;
+        };
+        unsigned visits = 0;
+        std::deque<Item> full(kQueueLimit);
+        full.emplace_back().internal_mgmt = true;
+        full.emplace_back().internal_mgmt = true;
+        full.back().critical_delba = true;
+        for (auto &f : full) f.tx.visits = &visits;
+        full[5].tx.acked = full[7].tx.acked = true;
+        full[7].tx.slot = 9;
+        TxAdmissionBatch batch;
+        CHECK(batch.try_admit(true, full, 0, false, kQueueLimit) && full.size() == kQueueLimit + 1 &&
+              full[6].tx.slot == 9, "retire only the non-head completion whose slot was released");
+        full.emplace_back().tx.visits = &visits;
+        const unsigned scanned = visits;
+        for (unsigned i = 0; i < 128; ++i)
+          CHECK(!batch.try_admit(true, full, 0, i % 2 != 0, kQueueLimit), "reject full batch");
+        CHECK(scanned && visits == scanned, "rejected frames never rescan the saturated queue");
+        full[6].tx.slot = -1;
+        batch = {};
+        CHECK(batch.try_admit(true, full, 0, true, kQueueLimit) &&
+              !batch.try_admit(true, full, 1, false, kQueueLimit) && full.size() == kQueueLimit + 1,
+              "released slot admits exactly one aggregate despite both management reserves");
+      }
+
+      std::deque<Entry> pass{single, single, uq[0], uq[1]};
+      auto &a = pass.front();
+      a.tx.attempts = 1;
+      a.tx.first_us = now;
+      a.tx.next_us = now + 500;
+      PeerBlockSet skipped;
+      if (!a.tx.ready(now)) skipped.block(a);
+      CHECK(skipped.blocked(pass[1]) && !skipped.blocked(pass[2]) && !skipped.blocked(pass[3]),
+            "retry backoff holds same-peer B but allows management and other-peer data");
+      a.tx.slot = 3;
+      PeerBlockSet submitted;
+      submitted.block(a);
+      CHECK(!submitted.blocked(pass[1]), "in-flight A permits concurrent B");
+      a.tx.slot = -1;
+      a.tx.abandon = true;
+      PeerBlockSet many;
+      std::deque<Entry> large(kQueueLimit, single);
+      bool exact = true;
+      for (size_t i = 0; i < large.size(); ++i) {
+        auto &entry = large[i];
+        entry.frame[9] = static_cast<uint8_t>(i % 32);
+        const bool held = i % 32 < 16;
+        const bool seen = many.blocked(entry);
+        exact &= seen == (held && i >= 32);
+        if (!seen && held) many.block(entry);
+        if (i == 7) {
+          many.block(entry);
+          exact &= !many.spill;
+        }
+        if (i == 8) exact &= many.spill.has_value();
+      }
+      CHECK(exact && many.spill && many.spill->size() == 8,
+            "4096 single-entry lookups block exactly 16 peers without queue access");
+
+      PeerBlockSet expired;
+      expired.block(a);
+      CHECK(!expired.blocked(pass[1]), "expired A no longer holds B");
+    }
+    {
+      using namespace be201;
+      struct Entry {
+        std::vector<uint8_t> frame;
+        awdl::UnicastRetry tx{};
+        bool internal_mgmt = true, tx_addba = true, superseded = false;
+      };
+      struct {
+        bool addba_submitted = false;
+        unsigned asks = 0;
+        uint64_t asks_total = 0, last_ask_us = 0;
+      } agg;
+      const uint8_t peer[6] = {2};
+      const Entry ask{{0xd0, 0, 0, 0, 2, 0, 0, 0, 0, 0}};
+      std::deque<Entry> queue;
+      constexpr auto interval = awdl::kBaTxAskIntervalUS;
+      auto probe = [&](uint64_t now) {
+        return probe_direct(agg.asks, now - agg.last_ask_us >= interval, false, false);
+      };
+      for (uint64_t t = 1000000; t <= 1400000; t += interval) {
+        if (!unsent_tx_addba(queue, peer)) queue.push_front(ask);
+        CHECK(queue.size() == 1 && !agg.asks && !agg.asks_total && !agg.last_ask_us && !probe(t),
+              "400 ms with a full TX window leaves one unsent ADDBA and no probe");
+      }
+      uint64_t t = 1400000;
+      for (int i = 0; i < 4; ++i, t += interval) {
+        if (!unsent_tx_addba(queue, peer)) queue.push_front(ask);
+        auto &f = queue.front();
+        f.tx.slot = i;
+        f.tx.attempts = 1;
+        note_tx_addba(agg, f, t, true);
+        ++f.tx.attempts;
+        note_tx_addba(agg, f, t + 1, true);
+        CHECK(agg.addba_submitted && agg.asks == unsigned(i + 1) && agg.asks_total == agg.asks && agg.last_ask_us == t &&
+              !probe(t + interval - 1), "only first hardware submission starts the ADDBA interval");
+        if (i < 3) queue.pop_front();
+      }
+      CHECK(probe(t), "four submitted requests and a full interval allow direct probing");
+      queue.push_front(ask);
+      queue.push_back(ask);
+      queue.back().tx_addba = false;
+      cancel_tx_addba(queue);
+      CHECK(queue.size() == 2 && queue.front().tx.slot == 3 && queue.front().superseded &&
+            !queue.back().tx_addba && !queue.back().superseded,
+            "leaving Asking erases unsent requests, suppresses retries and preserves unrelated management");
+    }
+    {
+      struct Single { awdl::UnicastRetry tx; };
+      std::deque<Single> uq(2);
+      struct CountScans {
+        std::deque<Single> &queue;
+        unsigned scans = 0;
+        auto begin() { ++scans; return queue.begin(); }
+        auto end() { return queue.end(); }
+      } counted{uq};
+      be201::SlotOwnership slots;
+      uint64_t missing = 0, gave_up = 0;
+      slots.submit(counted, 3, &uq[0].tx, missing, gave_up);
+      slots.submit(counted, 7, &uq[1].tx, missing, gave_up);
+      CHECK(!counted.scans && slots.inflight() == 2, "free slots never scan the queue");
+      for (unsigned wrap = 1; wrap <= 2; ++wrap) {
+        auto &stale = uq.back().tx;
+        auto &fresh = uq.emplace_back().tx;
+        CHECK(slots.submit(counted, 7, &fresh, missing, gave_up) && counted.scans == wrap &&
+              stale.slot == -1 && stale.abandon && missing == wrap && gave_up == wrap,
+              "SSN reuse retires exactly one lost status before assigning slot 7");
+        CHECK(slots.inflight() == 2 && std::count_if(uq.begin(), uq.end(), [](const auto &f) { return f.tx.slot == 7; }) == 1,
+              "slot 7 has one owner on each ring wrap");
+      }
+      for (auto &f : uq) {
+        if (f.tx.slot != 7) continue;
+        slots.release(f.tx);
+        f.tx.acked = true;
+        break;
+      }
+      CHECK(uq.back().tx.acked && !uq[1].tx.acked && !uq[2].tx.acked && slots.inflight() == 1 &&
+            be201::retire_finished(uq) == 3 && uq.size() == 1 && uq.front().tx.slot == 3,
+            "only the newest frame receives the slot 7 completion");
+
+      // Another lost unicast status, then multicast gets slot 7 on wrap.
+      slots.submit(counted, 7, &uq.emplace_back().tx, missing, gave_up);
+      CHECK(counted.scans == 2, "completion clears occupancy without a stale scan on reuse");
+      CHECK(slots.submit(counted, 7, nullptr, missing, gave_up) &&
+            uq.back().tx.abandon && uq.back().tx.slot == -1 && slots.inflight() == 1 && missing == 3 && gave_up == 3,
+            "multicast reuse retires the lost unicast without taking an inflight credit");
+      CHECK(be201::retire_finished(uq) == 1 && uq.size() == 1 && uq.front().tx.slot == 3 &&
+            std::none_of(uq.begin(), uq.end(), [](const auto &f) { return f.tx.slot == 7; }),
+            "multicast completion has no unicast owner and leaves slot 3 outstanding");
+      slots.submit(counted, 7, nullptr, missing, gave_up);
+      uq.clear();
+      slots = {};
+      slots.submit(counted, 3, &uq.emplace_back().tx, missing, gave_up);
+      CHECK(counted.scans == 3 && slots.inflight() == 1, "multicast and listener reset leave no stale owners");
+    }
+    for (bool a_first : {false, true}) {
+      using namespace be201;
+      struct {
+        TxActivity activity;
+        uint8_t dest[6] = {2, 1};
+        bool have_dest = true, switch_pending = false;
+      } agg;
+      TxDemand demand;
+      const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
+      auto burst = [&](const uint8_t *mac, uint64_t now) {
+        const bool current = mac == a;
+        const unsigned threshold = current ? kTxReenterFrames : 24u;
+        for (unsigned i = 0; i < threshold; ++i)
+          record_demand(agg, mac, now, demand.note(mac, 1500, now, threshold), current, false, 1500);
+      };
+      if (a_first) burst(a, 999999);
+      burst(b, 1000000);
+      burst(a, 1000001);
+      auto &activity = agg.activity;
+      CHECK(agg.have_dest && !std::memcmp(agg.dest, b, 6) && activity.burst_us == 1000000 &&
+            activity.peer_burst_us == 1000001 && activity.last_peer_us == 1000001,
+            "B-A and A-B-A preserve B's request while A renews its agreement");
+      auto ready = [&](uint64_t now, unsigned queued, unsigned waiting) {
+        return activity.switch_requested(now, false) && can_switch(now - activity.last_peer_us, queued, waiting);
+      };
+      CHECK(!ready(1500000, 0, 0) && !ready(1500001, 1, 0) && !ready(1500001, 0, 1) && ready(1500001, 0, 0),
+            "B can switch only after A drains and idles for 500 ms");
+      agg.switch_pending = ready(1500001, 0, 0);
+      CHECK(activity.requested(1500001, false, agg.switch_pending) && !std::memcmp(agg.dest, b, 6),
+            "Off sets up B after its short burst expires");
+    }
+    {
+      using namespace be201;
+      TxDemand demand;
+      TxActivity activity;
+      const uint8_t peer[6] = {2, 1};
+      constexpr uint64_t start = 1000000;
+      activity.burst_us = start; // Original setup request.
+      auto enqueue = [&](uint64_t now) {
+        const bool hit = demand.note(peer, 1200, now, kTxReenterFrames);
+        activity.note(now, hit, true, false, 1200);
+        return route_via_agg(true, true, true, true, false, 1200, false, activity.peer_burst_us, 0, now, 0, hit);
+      };
+      for (unsigned i = 0; i < 8; ++i) enqueue(start);
+      CHECK(enqueue(start + 400000), "isolated payload still follows the active burst");
+      unsigned count = 1;
+      activity.submitted(start + 401000, count, true);
+      CHECK(!count && activity.burst_us == start && activity.peer_burst_us == start && activity.last_peer_us == start &&
+            !within_us(start + 500000, activity.burst_us, kTxBurstHoldUS) &&
+            !agg_tx_flow_active(count, activity.peer_burst_us, start + 500000),
+            "isolated enqueue and submission leave the original 500 ms deadline intact");
+      for (unsigned i = 2; i <= 10; ++i)
+        CHECK(!enqueue(start + i * 400000) && activity.burst_us == start && activity.peer_burst_us == start,
+              "one payload every 400 ms cannot revive retained aggregation");
+      count = kTxReenterFrames;
+      activity.submitted(start + 4100000, count, true);
+      CHECK(activity.peer_burst_us == start + 4100000 && count == 7, "real backlog renews hold before decrement");
+      for (unsigned i = 0; i < 8; ++i) enqueue(start + 4420000 + i * 200);
+      CHECK(activity.burst_us == start && activity.peer_burst_us == start + 4421400,
+            "eight payloads after a 320 ms away window renew only the agreement");
+    }
+    {
+      using namespace be201;
+      TxActivity activity;
+      constexpr uint64_t start = 1000000;
+      activity.note(start, true, true, false, 1500);           // A
+      activity.note(start + 450000, true, false, false, 1500); // B
+      unsigned waiting = kTxReenterFrames + 1;
+      while (waiting > 1) activity.submitted(start + 600000, waiting, true);
+      const bool refreshed = activity.submitted(start + 620000, waiting, true);
+      const auto switch_to_b = [&](uint64_t now) {
+        return activity.switch_requested(now, false) && can_switch(now - activity.last_peer_us, 0, waiting);
+      };
+      CHECK(!waiting && !refreshed && activity.peer_burst_us == start + 600000 &&
+            !switch_to_b(start + 620000) && !switch_to_b(start + 1099999) && switch_to_b(start + 1100000),
+            "B waits 500 ms from A's backlog refresh even after A drains");
+    }
+    {
+      using namespace be201;
+      const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
+      const uint8_t *dest = nullptr;
+      TxDemand demand;
+      TxActivity activity;
+      KeptSend kept;
+      unsigned waiting = 0;
+      const bool was_bulk = activity.bulk_active(1000000, false, true, false);
+      for (unsigned i = 0; i < 124; ++i) {
+        const bool retained = i < 100;
+        const auto *mac = retained ? a : b;
+        const auto now = 999901u + i + (retained ? 0 : 4);
+        const bool hit = demand.note(mac, 1500, now, retained ? kTxReenterFrames : 24u);
+        kept.note_demand(now, activity, retained, hit);
+        activity.note(now, hit, retained, false, 1500);
+        if (hit && !retained) dest = mac;
+        if (route_via_agg(true, retained, true, true, was_bulk, 1500, waiting != 0,
+                          activity.peer_burst_us, 0, now, waiting, hit)) {
+          kept.admit_wait_frame(0);
+          ++waiting;
+        }
+      }
+      bool switch_pending = false;
+      const auto requested = [&](uint64_t now) {
+        return dest && activity.requested(now, false, switch_pending);
+      };
+      CHECK(waiting == 93 && dest == b && activity.peer_burst_us == 1000000 && activity.burst_us == 1000028,
+            "one batch retains A frames 8..100 and records B's 24-frame switch request separately");
+      const bool bulk = activity.bulk_active(1000028, false, requested(1000028), false);
+      CHECK(!was_bulk && bulk && kept.armed && kept.latest_gen == 1 && kept.before_submit(0, 1000, 17, 1) && kept.checking,
+            "B cannot hide A's re-entry or skip its kept-send BA baseline");
+      while (waiting) activity.submitted(1000028, waiting, true);
+      auto try_switch = [&](uint64_t now) {
+        return activity.switch_requested(now, false) && can_switch(now - activity.last_peer_us, 0, waiting);
+      };
+      CHECK(!try_switch(1499900) && !requested(1500100) && !requested(2400000) &&
+            !activity.switch_requested(2500028, false) && activity.switch_requested(2500028, true),
+            "Off ignores stale demand and unswitched requests expire after 1.5 s");
+      struct Single {
+        bool ends_ba;
+        awdl::UnicastRetry tx;
+        bool data = false;
+        std::vector<uint8_t> frame;
+        bool internal_mgmt = false, critical_delba = false;
+      };
+      {
+        auto stalled = kept;
+        auto recent = activity;
+        constexpr uint64_t now = 2500029;
+        recent.peer_burst_us = now - 1; // A stayed active while B's request expired.
+        const bool old_bulk = recent.bulk_active(now, false, false, false);
+        bool off = stalled.check(1256, 17, 0) == awdl::KeptSendCheck::Stalled;
+        if (off) recent.peer_burst_us = 0;
+        std::deque<Single> teardown{{true, {}}};
+        bool latched = false;
+        const auto start = [&] {
+          return off && dest && recent.requested(now, false, latched) && setup_queue_ready(teardown, dest, latched);
+        };
+        CHECK(old_bulk && off && !recent.switch_requested(now, false) && !start() && !latched,
+              "kept A stall cannot latch expired B demand behind DELBA");
+        teardown.clear();
+        CHECK(!start(), "finishing A teardown does not start ADDBA for expired B");
+      }
+      constexpr uint64_t switch_at = 1500100;
+      switch_pending = try_switch(switch_at);
+      CHECK(switch_pending, "B switches even when polling misses the 28 us overlap");
+      std::deque<Single> queue{{true, {}}};
+      queue[0].tx.slot = 1;
+      const auto ready = [&](uint64_t now) {
+        return activity.bulk_active(now, true, requested(now), false) && !pending_delba(queue);
+      };
+      const auto done = switch_at + 1100000;
+      CHECK(!within_us(done, activity.burst_us, kTxBurstHoldUS) && !ready(done),
+            "in-flight DELBA delays setup past B's demand window");
+      queue[0].tx.acked = true;
+      CHECK(dest == b && ready(done), "DELBA completion releases B for setup without new traffic");
+      switch_pending = false;
+      CHECK(!ready(done), "setup consumes the switch request");
+    }
+    {
+      using namespace be201;
+      using awdl::KeptSendCheck;
+      for (bool old_ba : {false, true}) {
+        KeptSend kept;
+        std::deque<WaitFrame> wait;
+        struct Single { std::vector<uint8_t> frame; bool data = true; awdl::UnicastRetry tx{}; };
+        const uint8_t peer[6] = {2};
+        std::deque<Single> uq(7);
+        for (auto &f : uq) { f.frame.resize(24); f.frame[4] = peer[0]; }
+        auto append = [&](unsigned count, uint64_t now) {
+          kept.on_reenter();
+          for (unsigned i = 0; i < count; ++i)
+            wait.push_back({{}, now + i, kept.admit_wait_frame(0)});
+        };
+        append(93, 1000000);
+        CHECK(kept.armed && !kept.checking && uq_has_pending_peer_data(uq, peer),
+              "seven singles block 93 aggregate frames");
+        append(old_ba ? 256 : 163, 1500100);
+        if (old_ba) append(10, 2000400);
+        CHECK(kept.check_gen == 1 && kept.latest_gen == (old_ba ? 3u : 2u) && kept.armed && !kept.checking,
+              "re-entry preserves the earliest unsubmitted generation");
+        uq.clear();
+        unsigned queued = 0, sent = 1000;
+        while (!wait.empty() && !uq_has_pending_peer_data(uq, peer) &&
+               kept.before_submit(queued, sent, 17, wait.front().gen)) {
+          ++queued;
+          ++sent;
+          wait.pop_front();
+        }
+        CHECK(queued == 93 && wait.front().gen == 2 && kept.checking && kept.rearm_on_ack &&
+              kept.base_frames == 1000, "first generation counts and the next waits for drain");
+        if (old_ba) {
+          auto gap = kept;
+          CHECK(gap.check(sent, 18, 1) == KeptSendCheck::Acked &&
+                !gap.before_submit(1, sent, 18, 3) && gap.check_gen == 3 &&
+                gap.before_submit(0, sent, 19, 3) && gap.checking && gap.base_acked == 19,
+                "an empty generation advances to the actual front before draining");
+          CHECK(kept.check(sent, 18, 1) == KeptSendCheck::Acked && kept.armed && kept.check_gen == 2 &&
+                !kept.before_submit(1, sent, 18, 2), "old BA rearms but cannot release an undrained tail");
+        } else {
+          CHECK(kept.check(sent, 17, 0) == KeptSendCheck::Wait, "93 zero-BA completions remain pending");
+        }
+        const unsigned acked = old_ba ? 19 : 17;
+        queued = 0;
+        bool submitted = true;
+        while (!wait.empty() && wait.front().gen == 2) {
+          submitted &= kept.before_submit(queued, sent, acked, wait.front().gen);
+          wait.pop_front();
+          ++queued;
+          ++sent;
+        }
+        CHECK(submitted && wait.size() == (old_ba ? 10u : 0u) && kept.check_gen == 2 && !kept.rearm_on_ack && kept.base_acked == acked &&
+              kept.base_frames == (old_ba ? 1093 : 1000) &&
+              kept.check(sent, acked, 1) == KeptSendCheck::Wait &&
+              kept.check(sent, acked, 0) == KeptSendCheck::Stalled,
+              "stall at 93 + 163 completions without BA, or 256 after a late BA");
+      }
+    }
+    {
+      using namespace be201;
+      KeptSend kept;
+      TxDemand demand;
+      TxActivity activity;
+      const uint8_t peer[6] = {2};
+      activity.note(1000000, true, true, false, 1500);
+      const bool previous_bulk = activity.bulk_active(1499000, false, true, false);
+      constexpr uint64_t now = 1501000;
+      CHECK(previous_bulk && !agg_tx_flow_active(0, activity.peer_burst_us, now),
+            "499 ms bulk tick cannot gate traffic at 501 ms");
+      for (unsigned i = 1; i <= 8; ++i) {
+        const bool hit = demand.note(peer, 1500, now, kTxReenterFrames);
+        kept.note_demand(now, activity, true, hit);
+        activity.note(now, hit, true, false, 1500);
+        CHECK(route_via_agg(true, true, true, true, previous_bulk, 1500, false,
+                            activity.peer_burst_us, 0, now, 0, hit) == (i == 8),
+              "without an idle tick only frame eight re-enters aggregation");
+      }
+      CHECK(kept.admit_wait_frame(0) == 1 && kept.before_submit(0, 1000, 17, 1) &&
+            kept.checking && kept.check(1256, 17, 0) == awdl::KeptSendCheck::Stalled,
+            "501 ms re-entry detects 256 completions without a BA");
+    }
+    {
+      using namespace be201;
+      KeptSend kept;
+      std::deque<WaitFrame> wait;
+      wait.push_back({{}, 1000000, kept.admit_wait_frame(0)});
+      // A pending prefix blocks the fresh agreement until the next burst.
+      TxActivity activity;
+      activity.note(wait.front().queued_us, true, true, false, 1500);
+      kept.note_demand(1501000, activity, true, true);
+      wait.push_back({{}, 1501000, kept.admit_wait_frame(0)});
+      CHECK(kept.armed && wait.front().gen == 0 && wait.back().gen == 1 &&
+            kept.before_submit(0, 0, 0, wait.front().gen), "gen zero can submit ahead of the armed send");
+      wait.pop_front();
+      CHECK(!kept.before_submit(1, 1, 0, wait.front().gen) &&
+            kept.before_submit(0, 1, 1, wait.front().gen) && kept.checking &&
+            kept.base_frames == 1 && kept.base_acked == 1 &&
+            kept.check(257, 1, 0) == awdl::KeptSendCheck::Stalled,
+            "the first BA from the delayed prefix generation establishes the next baseline");
+    }
+    {
+      be201::KeptSend kept;
+      kept.on_reenter();
+      const auto first = kept.admit_wait_frame(0);
+      kept.on_reenter();
+      const auto second = kept.admit_wait_frame(0);
+      CHECK(first == 1 && second == 2 && kept.before_submit(0, 0, 0, first) &&
+            kept.armed && !kept.checking && kept.check_gen == second &&
+            !kept.before_submit(1, 1, 0, second) &&
+            kept.before_submit(0, 1, 1, second) && kept.checking &&
+            kept.base_frames == 1 && kept.base_acked == 1 &&
+            kept.check(257, 1, 1) == awdl::KeptSendCheck::Wait &&
+            kept.check(257, 1, 0) == awdl::KeptSendCheck::Stalled,
+            "queued gen 2 drains gen 1's first BA and stalls after 256 unacked completions");
+    }
+    {
+      uint8_t frame[4097]{};
+      const auto valid = [&](uint8_t fc, uint8_t flags, size_t len) {
+        frame[0] = fc;
+        frame[1] = flags;
+        return be201::valid_tx_frame(frame, len);
+      };
+      CHECK(!valid(0x08, 0, 20) && valid(0x08, 0, 24) &&
+            valid(0x08, 0, 4096) && !valid(0x08, 0, 4097), "client data frame length limits");
+      CHECK(!valid(0x88, 0, 25) && valid(0x88, 0, 26) &&
+            !valid(0x08, 3, 29) && valid(0x08, 3, 30) &&
+            !valid(0x88, 0x83, 35) && valid(0x88, 0x83, 36), "QoS, fourth address and HT control");
+      CHECK(!valid(0, 0, 23) && valid(0, 0, 24) && !valid(0xd4, 0, 9) &&
+            valid(0xd4, 0, 10) && valid(0xc4, 0, 10) &&
+            !valid(0xb4, 0, 15) && valid(0xb4, 0, 16), "management and control header lengths");
+    }
+    {
+      using namespace be201;
+      KeptSend kept;
+      TxDemand demand;
+      TxActivity activity;
+      const uint8_t peer[6] = {2};
+      struct Entry {
+        awdl::UnicastRetry tx{};
+        bool internal_mgmt = false, critical_delba = false;
+      };
+      std::deque<Entry> singles(4089);
+      for (unsigned i = 1; i <= 9; ++i) {
+        const auto now = 1000000 + i;
+        const bool hit = demand.note(peer, 1500, now, kTxReenterFrames);
+        kept.note_demand(now, activity, true, hit);
+        activity.note(now, hit, true, false, 1500);
+        if (!TxAdmissionBatch{}.try_admit(true, singles, 0, hit, kQueueLimit)) {
+          CHECK(i == 8 && hit && kept.pending_new_send && !kept.latest_gen,
+                "4089 + seven singles drop the re-entry frame but retain demand");
+          singles.pop_front();
+        } else if (!hit) {
+          singles.emplace_back();
+        } else {
+          CHECK(i == 9 && kept.admit_wait_frame(0) == 1 && kept.armed && !kept.pending_new_send,
+                "frame nine consumes the pending re-entry once space opens");
+        }
+      }
+      CHECK(kept.before_submit(0, 1000, 17, 1) &&
+            kept.check(1256, 17, 0) == awdl::KeptSendCheck::Stalled,
+            "queue-full re-entry still detects 256 zero-BA completions");
+    }
+    {
+      using awdl::KeptSendCheck;
+      be201::KeptSend bursts;
+      for (unsigned i = 0; i < 3; ++i) {
+        const auto sent = 1000 + 93 * i;
+        bursts.on_reenter();
+        const auto gen = bursts.admit_wait_frame(i ? 2 : 0);
+        if (i) {
+          CHECK(!bursts.before_submit(2, sent, 14, gen) &&
+                bursts.check(sent, 14, 0) == KeptSendCheck::Wait, "drain each short burst without a BA");
+        }
+        CHECK(bursts.before_submit(0, sent, 14, gen) && bursts.base_frames == 1000,
+              "re-entry preserves an unfinished check");
+      }
+      CHECK(bursts.check(1279, 14, 24) == KeptSendCheck::Wait &&
+            bursts.check(1279, 14, 23) == KeptSendCheck::Stalled,
+            "three 93-frame bursts stall at exactly 256 completions without BA");
+      for (bool same_tick : {true, false}) {
+        be201::KeptSend kept;
+        kept.on_reenter();
+        CHECK(kept.admit_wait_frame(2) == 1 && !kept.before_submit(1, 1000, 13, 1) &&
+              kept.before_submit(0, 1000, 14, 1) && kept.base_acked == 14,
+              "drain outstanding BAs before taking the first baseline");
+        kept.on_reenter();
+        CHECK(kept.admit_wait_frame(same_tick ? 0 : 2) == 2, "admit before checking poll results");
+        if (!same_tick) {
+          CHECK(kept.check(1093, 14, 2) == KeptSendCheck::Wait && !kept.before_submit(2, 1093, 14, 2),
+                "overlapping burst waits for the old hardware tail");
+        }
+        CHECK(kept.check(1093, 15, same_tick ? 0 : 1) == KeptSendCheck::Acked &&
+              kept.armed && kept.check_gen == 2 && kept.before_submit(1, 1093, 15, 1) &&
+              !kept.before_submit(1, 1094, 15, 2) && kept.before_submit(0, 1094, 16, 2) &&
+              kept.base_frames == 1094 && kept.base_acked == 16,
+              "same- or next-tick BA releases older software frames and isolates the new baseline");
+        CHECK(kept.check(1187, 17, 0) == KeptSendCheck::Acked && !kept.check_gen && !kept.armed,
+              "only a new BA satisfies the new send");
+      }
+      be201::KeptSend kept;
+      kept.on_reenter();
+      CHECK(kept.admit_wait_frame(1) == 1 && kept.before_submit(0, 20, 0, 1) &&
+            !kept.armed && !kept.checking && !kept.check_gen && be201::stalled(false, 128, 0),
+            "draining without any BA leaves ordinary stall detection active");
+      kept.on_reenter();
+      kept = {};
+      CHECK(!kept.pending_new_send && !kept.latest_gen && !kept.check_gen && !kept.armed &&
+            !kept.checking && !kept.rearm_on_ack, "session reset discards pending re-entry and generations");
+    }
+    {
+      using namespace be201;
       constexpr uint64_t bulk = 1000000;
+      TxActivity activity{bulk, bulk, bulk};
+      TxDemand demand;
+      const uint8_t b[6] = {2, 2};
       uint64_t last_agg = bulk;
       unsigned wait = 1, singles = 0;
       bool routing_ok = true, gate_ok = true;
@@ -1494,24 +2682,34 @@ int main(int argc, char **argv) {
       for (unsigned ms = 1; ms <= 700; ++ms) {
         const uint64_t now = bulk + ms * 1000;
         // Hardware still reports outstanding ACKs even after the host queue drains.
-        const bool via = route_via_agg(true, true, true, true, false, 80, true, bulk, last_agg, now);
-        routing_ok &= via == (ms < 200);
+        activity.note(now, false, true, false, 80);
+        const bool via = route_via_agg(true, true, true, true, false, 80, true, activity.peer_burst_us, last_agg, now, 0);
+        routing_ok &= via == (ms < 500);
+        if (ms >= 477 && ms <= 500)
+          activity.note(now, demand.note(b, 1500, now), false, false, 1500);
+        if (ms == 500)
+          CHECK(activity.burst_us == now && activity.last_peer_us == bulk &&
+                !can_switch(now - activity.last_peer_us, 1, wait), "peer B waits only for A's remaining hardware ACK");
+        if (ms == 501)
+          CHECK(can_switch(now - activity.last_peer_us, 0, wait), "continuous tiny ACKs let B switch after drain");
         if (via) ++wait;
         else ++singles;
-        const bool active = agg_tx_flow_active(true, false, true, 0, bulk, now);
-        pause.step(active && ms % 40 < 20, now);
+        const bool active = agg_tx_flow_active(0, bulk, now);
+        pause.step(active && ms % 40 >= 20, now);
         if (wait && !pause.paused) {
           wait -= (std::min)(wait, 3u);
           last_agg = now;
         }
         gate_ok &= active == (ms < 500) && (ms < 500 || !pause.paused);
       }
-      CHECK(routing_ok, "ACK routing expires independently of queued frames and recent ACK TX");
+      CHECK(routing_ok && route_via_agg(true, true, true, true, false, 80, false, bulk, 0, bulk + 320000, 0) &&
+            route_via_agg(true, true, true, true, false, 80, true, bulk, 0, bulk + 500000, 1),
+            "ACKs bridge 7/16 away gaps and stay ordered behind queued payloads");
       CHECK(gate_ok, "residual ACKs cannot hold the peer gate");
-      CHECK(!wait && singles == 501 && pause.pauses && pause.resumes &&
-            agg_tx_flow_active(true, false, true, 1, bulk, bulk + 700000) &&
-            route_via_agg(true, true, true, true, false, 1200, false, 0, 0, bulk) &&
-            route_via_agg(false, true, true, true, false, 80, true, 0, 0, bulk),
+      CHECK(!wait && singles == 201 && pause.pauses && pause.resumes &&
+            agg_tx_flow_active(1, bulk, bulk + 700000) &&
+            !route_via_agg(true, true, true, true, true, 80, false, 0, 0, bulk, 0) &&
+            route_via_agg(false, true, true, true, false, 80, true, 0, 0, bulk, 0),
             "ACK queue drains while pending bulk and legacy ordering stay protected");
     }
     {
@@ -1658,16 +2856,16 @@ int main(int argc, char **argv) {
             "RX BA reuse checks token, initial SSN and window");
       struct FakeQItem {
         std::vector<uint8_t> frame;
-        struct { int slot = -1; bool abandon = false; } tx;
+        awdl::UnicastRetry tx{};
         int rx_ba_tid = -1;
-        bool superseded = false;
+        bool superseded = false, data = false, internal_mgmt = false, critical_delba = false, ends_ba = false;
       };
       std::deque<FakeQItem> fq;
       uint8_t fake_resp[12]{};
       fake_resp[4] = 0x2e; fake_resp[5] = 0xbf;
       be201::queue_rx_ba(fq, fake_resp, sizeof(fake_resp), 0);
       be201::cancel_rx_ba(fq, fake_resp + 4, 0);
-      CHECK(fq.size() == 1 && fq[0].superseded && fq[0].tx.abandon,
+      CHECK(fq.empty(),
             "peer DELBA cancels queued RX ADDBA acceptance for the same peer and TID");
     }
     {
@@ -1748,38 +2946,158 @@ int main(int argc, char **argv) {
       bool busy = true, continuous = true;
       for (unsigned i = 0; i <= 400; ++i) {
         const uint64_t now = 200000 + i * be201::kYieldTickUS;
-        // First tick drains a burst. The remaining five see 1+2+1+2+1 frames.
+        // First tick drains a burst. The remaining seven see alternating 1/2 frames.
         if (!cycle.paused)
           raw += now - backlog.yield_resumed_us == be201::kYieldTickUS ? 20 : 1 + i % 2;
         const auto effective = backlog.sample(now, cycle.paused, raw,
             busy ? be201::kFallbackRxDrainUS : be201::kRxBacklogDrainUS);
         const bool rx_in = rx_input_watch.tick(now, effective);
-        if (i == 13) CHECK(raw == 20 && effective == 0, "first fallback tick drops all 20 backlog frames");
-        if (i == 18) CHECK(!rx_in && effective == 7, "one short visit alone is below the input threshold");
-        if (i == 32) CHECK(rx_in, "the second visit qualifies downlink input across the AWDL pause");
+        if (i == 9) CHECK(raw == 20 && effective == 0, "first fallback tick drops all 20 backlog frames");
+        if (i == 14) CHECK(!rx_in && effective == 7, "seven frames remain below the input threshold");
+        if (i == 16) CHECK(rx_in && effective == 10, "one visit qualifies downlink input");
         busy = i < 40 || rx_in;
-        if (i >= 32) continuous &= rx_in;
+        if (i >= 16) continuous &= rx_in;
         cycle.max_pause_us = busy ? be201::kInputBurstUS : 4500000;
         cycle.visit_us = cycle.min_back_us = busy ? be201::kFallbackVisitUS : 500000;
         if (cycle.tick(now, (i + 1) * burst, true) == Action::Resume)
           backlog.on_resume(now);
       }
       CHECK(continuous, "60 Hz downlink alone keeps every fallback visit interactive after TX stops");
-      CHECK(cycle.pauses == 23, "fallback repeats 300/150 ms cycles for ten seconds");
+      CHECK(cycle.pauses == 26, "fallback repeats 200/200 ms cycles for ten seconds");
+      using namespace be201;
+      CHECK(small_frames_tick_cap(0) == 2 && small_frames_tick_cap(25000) == 2 &&
+            small_frames_tick_cap(35000) == 3 && small_frames_tick_cap(40000) == 4 &&
+            small_frames_tick_cap(200000) == 4, "scale delayed samples and bound long stalls");
+      bool sufficient_visit = true;
+      // Independent maxima bound every pair of pause and visit intervals.
+      uint64_t max_pause = 0, max_visit = 0;
+      for (uint64_t dt = 25000; dt <= 50000; ++dt) {
+        const auto ticks = (kFallbackVisitUS + dt - 1) / dt;
+        max_pause = std::max(max_pause, ((kInputBurstUS + dt - 1) / dt) * dt);
+        max_visit = std::max(max_visit, ticks * dt);
+        sufficient_visit &= (ticks - 1) * dt * 60 / 1000000 >= kInputBurstFrames;
+      }
+      CHECK(max_pause + max_visit < sta_yield::kClickWindowUS,
+            "every asymmetric 25..50 ms tick pair keeps the cycle below 500 ms");
+      CHECK(sufficient_visit, "after dropping one tick each visit still captures eight 60 Hz frames");
+      auto delayed_input = [&](auto filter, uint64_t dt, uint64_t phase) {
+        auto controller = y;
+        sta_yield::ApWatch input(kInputBurstFrames, sta_yield::kClickWindowUS, kInteractiveHoldUS);
+        uint64_t now = 200000, offered = 0;
+        bool ap_busy = true;
+        // Seed one hold, then require the selected direction to renew it.
+        input.tick(now - 1, 0);
+        input.tick(now, kInputBurstFrames);
+        for (unsigned i = 1; i <= 1500; ++i) {
+          const auto prev = now;
+          now += dt ? dt : (i % 2 ? 35000 : 40000);
+          // Only the selected direction delivers input during each AP visit.
+          if (!controller.paused) offered += (now * 60 + phase) / 1000000 - (prev * 60 + phase) / 1000000;
+          const auto previous_suppressed = filter.suppressed;
+          const bool first_sample = filter.drop_first_after_resume;
+          const auto value = filter.sample(now, controller.paused, offered,
+                                           ap_busy ? kFallbackRxDrainUS : kRxBacklogDrainUS);
+          if (!controller.paused && !first_sample && filter.suppressed != previous_suppressed) return false;
+          ap_busy = input.tick(now, kInputBurstFrames + value);
+          controller.max_pause_us = ap_busy ? kInputBurstUS : 4500000;
+          controller.visit_us = controller.min_back_us = ap_busy ? kFallbackVisitUS : 500000;
+          if (controller.tick(now, (i + 1) * burst, true) == Action::Resume) filter.on_resume(now);
+          if (!ap_busy) return false;
+        }
+        return controller.pauses >= 70;
+      };
+      // Zero selects alternating 35/40 ms ticks. Phase is in millionths of a frame.
+      for (auto dt : {25000, 38800, 39000, 40000, 50000, 0}) {
+        for (auto phase : {0, 250000, 500000, 750000, 999999}) {
+          CHECK(delayed_input(RxBacklogFilter{}, dt, phase), "delayed fallback visits sustain 60 Hz downlink alone");
+          CHECK(delayed_input(TxInputFilter{}, dt, phase), "delayed fallback visits sustain 60 Hz uplink alone");
+        }
+      }
+      // Keep the firmware clock running across pauses. Align the specified
+      // batch with the first resume, then let detections drive the schedule.
+      auto batched_input = [&](auto filter, bool start_busy, uint64_t dt_pause, uint64_t dt_visit, uint64_t offset) {
+        auto controller = y;
+        sta_yield::ApWatch input(kInputBurstFrames, sta_yield::kClickWindowUS, kInteractiveHoldUS);
+        constexpr uint64_t period = 102400;
+        uint64_t now = 200000, raw = 0, slot = 0;
+        bool busy = start_busy;
+        input.tick(199999, 0);
+        if (busy) input.tick(200000, raw = kInputBurstFrames);
+        filter.last_raw = raw;
+        for (unsigned i = 1; i <= 1000; ++i) {
+          now += controller.paused ? dt_pause : dt_visit;
+          if (slot && now >= slot) {
+            if (!controller.paused) raw += slot * 60 / 1000000 - (slot - period) * 60 / 1000000;
+            slot += period;
+          }
+          const auto value = filter.sample(now, controller.paused, raw,
+                                           busy ? kFallbackRxDrainUS : kRxBacklogDrainUS);
+          const bool detected = input.tick(now, value);
+          if (busy && !detected) return false;
+          busy = detected;
+          controller.max_pause_us = busy ? kInputBurstUS : 4500000;
+          controller.visit_us = controller.min_back_us = busy ? kFallbackVisitUS : 500000;
+          const auto action = controller.tick(now, (i + 1) * burst, true);
+          if (action == Action::Resume) {
+            filter.on_resume(now);
+            if (!slot) slot = now + offset % period;
+          }
+          if (action == Action::Pause && !busy) return false; // Missed the first quiet visit.
+        }
+        return busy && controller.pauses >= 40;
+      };
+      CHECK(batched_input(RxBacklogFilter{}, false, 25088, 25088, 298000), "49-slot quiet cycle detects 60 Hz RX in one visit");
+      CHECK(batched_input(RxBacklogFilter{}, true, 25600, 25600, 20000), "five-slot fallback phase lock cannot expire input");
+      for (auto dt : {25000, 25088, 25600, 32000, 37500, 39385, 40000, 46545, 49999, 50000}) {
+        for (auto phase : {0, 15000, 20000, 30000, 45000, 60000, 75000, 90000, 102399}) {
+          CHECK(batched_input(RxBacklogFilter{}, false, dt, dt, phase), "quiet visits detect every sampled firmware phase");
+          CHECK(batched_input(RxBacklogFilter{}, true, dt, dt, phase), "fallback sustains every sampled firmware phase");
+        }
+      }
+      // 1000 ticks run for at least 25 s, well beyond the initial 3 s hold.
+      for (auto [pause, visit] : {std::pair{40100, 38550}, {38550, 40100}, {45000, 45000}, {49000, 49000}}) {
+        // Ticks and batches lie on a 50 us grid. Each batch saturates the
+        // four-token bucket, so only the tick that samples it matters.
+        bool rx = true, tx = true;
+        for (unsigned phase = 0; phase < 102400; phase += 50) {
+          rx &= batched_input(RxBacklogFilter{}, true, pause, visit, phase);
+          tx &= batched_input(TxInputFilter{}, true, pause, visit, phase);
+        }
+        CHECK(rx, "fallback sustains RX at every batch phase including +30 ms");
+        CHECK(tx, "fallback sustains TX at every batch phase including +30 ms");
+      }
+      auto isolated_spike = [](auto filter) {
+        sta_yield::ApWatch input(kInputBurstFrames, sta_yield::kClickWindowUS, kInteractiveHoldUS);
+        for (uint64_t now = kYieldTickUS; now <= 10000000; now += kYieldTickUS)
+          input.tick(now, filter.sample(now, false, 0));
+        const auto value = filter.sample(10000000 + kYieldTickUS, false, 20);
+        return value == 4 && !input.tick(10000000 + kYieldTickUS, value);
+      };
+      CHECK(isolated_spike(RxBacklogFilter{}) && isolated_spike(TxInputFilter{}),
+            "ten seconds of quiet ticks cannot bank more than four frames");
+      auto delayed_spike = [](auto filter, uint64_t dt) {
+        sta_yield::ApWatch input(kInputBurstFrames, sta_yield::kClickWindowUS, kInteractiveHoldUS);
+        input.tick(100000, filter.sample(100000, false, 0));
+        const auto value = filter.sample(100000 + dt, false, 20);
+        return value == kSmallBucketMax && !input.tick(100000 + dt, value);
+      };
+      for (auto dt : {25000, 35000, 38800, 39000, 40000, 50000, 100000, 10000000})
+        CHECK(delayed_spike(RxBacklogFilter{}, dt) && delayed_spike(TxInputFilter{}, dt),
+              "one 20-frame spike cannot trigger input in either direction");
       be201::RxBacklogFilter replies;
       replies.on_resume(100000);
       sta_yield::ApWatch background(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
       background.tick(100000, 0);
       CHECK(!background.tick(126000, replies.sample(126000, false, 20, be201::kFallbackRxDrainUS)) &&
-            replies.rx_small_suppressed == 20 &&
-            replies.sample(151000, false, 40, be201::kFallbackRxDrainUS) == 3,
+            replies.suppressed == 20 &&
+            replies.sample(151000, false, 40, be201::kFallbackRxDrainUS) == 2,
             "late first fallback tick is discarded and subsequent ticks are capped");
       auto fallback = y;
-      CHECK(fallback.tick(499999, 2 * burst, true) == Action::None &&
-            fallback.tick(500000, 3 * burst, true) == Action::Resume &&
-            fallback.visiting(649999) && !fallback.visiting(650000) &&
-            fallback.tick(650000, 4 * burst, true) == Action::Pause,
-            "BE201 without dynamic quota gets 300 ms bursts and 150 ms visits");
+      CHECK(fallback.tick(399999, 2 * burst, true) == Action::None &&
+            fallback.tick(400000, 3 * burst, true) == Action::Resume &&
+            fallback.visiting(599999) && !fallback.visiting(600000) &&
+            fallback.tick(600000, 4 * burst, true) == Action::Pause,
+            "BE201 without dynamic quota gets 200 ms bursts and 200 ms visits");
       CHECK(!be201::defer_yield_for_interactive(false, true, false) &&
             !be201::defer_yield_for_interactive(true, false, false) &&
             !be201::defer_yield_for_interactive(true, true, true),
@@ -1915,9 +3233,21 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> frame;
         awdl::UnicastRetry tx{};
         int rx_ba_tid = -1;
-        bool superseded = false, ends_ba = false;
+        bool superseded = false, ends_ba = false, data = false, internal_mgmt = false, critical_delba = false;
+        uint64_t queued_us = 0;
       };
-      std::deque<Queued> queued;
+      std::deque<Queued> queued(100); // Client management frames.
+      for (unsigned i = 0; i < 100; ++i) {
+        auto &done = queued.emplace_back();
+        done.internal_mgmt = true;
+        done.tx.abandon = true;
+      }
+      CHECK(be201::mgmt_room(queued), "client and finished management frames leave BA reserve free");
+      for (unsigned i = 0; i < 63; ++i) queued.emplace_back().internal_mgmt = true;
+      CHECK(be201::mgmt_room(queued), "one internal BA slot remains");
+      queued.emplace_back().internal_mgmt = true;
+      CHECK(!be201::mgmt_room(queued), "64 unfinished internal frames fill the BA reserve");
+      queued.clear();
       awdl::AddbaRequest request{};
       std::memcpy(request.peer, phone, 6);
       request.tid = 6;
@@ -1939,12 +3269,12 @@ int main(int argc, char **argv) {
       queued.front().tx.slot = 7;
       be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 6);
       awdl::build_delba(d, pc, phone, bss, 6, false, 9);
-      be201::queue_rx_ba(queued, d, sizeof(d), 6);
+      be201::queue_rx_ba(queued, d, sizeof(d), 6, true);
       awdl::build_delba(d, phone, pc, bss, 6, false, 10);
-      be201::queue_rx_ba(queued, d, sizeof(d), 6);
+      be201::queue_rx_ba(queued, d, sizeof(d), 6, true);
       CHECK(!queued.front().ends_ba && queued.front().tx.ready(0) &&
-            !queued[1].superseded && queued[2].tx.abandon &&
-            queued[3].superseded && queued[3].tx.slot == 7 && !queued[3].tx.finished(),
+            queued.size() == 3 && !queued[1].superseded &&
+            queued[2].superseded && queued[2].tx.slot == 7 && !queued[2].tx.finished(),
             "Bz recipient DELBA replaces stale retries, keeps in-flight slots and leaves other peers alone");
       queued.clear();
       const auto respond = [&](uint16_t status) {
@@ -1958,18 +3288,249 @@ int main(int argc, char **argv) {
       request.ssn = 0;
       respond(awdl::kAddbaDeclined);
       CHECK(!std::memcmp(acceptance + 4, request.peer, 6) && !std::memcmp(d + 4, request.peer, 6) &&
-            queued[1].superseded && queued[1].tx.slot == 5 && !queued[1].tx.abandon &&
-            queued[0].frame[27] == awdl::kAddbaDeclined && queued[0].tx.ready(0),
+            queued.front().superseded && queued.front().tx.slot == 5 && !queued.front().tx.abandon &&
+            queued.back().frame[27] == awdl::kAddbaDeclined && queued.back().tx.ready(0),
             "same token with new SSN and failed replacement supersedes in-flight acceptance with decline");
       respond(0);
-      CHECK(queued[1].tx.abandon && queued.front().tx.ready(0), "success supersedes a pending decline");
+      CHECK(queued.size() == 2 && queued.back().tx.ready(0), "success supersedes a pending decline");
       be201::cancel_rx_ba(queued, request.peer, request.tid);
       respond(0);
-      CHECK(queued[1].tx.abandon && queued[0].tx.ready(0) && queued.back().tx.slot == 5,
+      CHECK(queued.size() == 2 && queued.back().tx.ready(0) && queued.front().tx.slot == 5,
             "ADDBA DELBA ADDBA leaves only the newest acceptance eligible");
       be201::cancel_rx_ba(queued, request.peer, request.tid);
-      CHECK(queued[0].tx.abandon && queued.back().superseded, "passive channel cancels stale retries without a reply");
+      CHECK(queued.size() == 1 && queued.back().superseded, "passive channel cancels stale retries without a reply");
 
+      // A full ring never completes slot 5. Only the latest unsent reply survives.
+      auto repeated = request;
+      const auto repeat_response = [&] {
+        awdl::build_addba_response(acceptance, repeated, pc, 11, false, 0);
+        return be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), repeated.tid);
+      };
+      bool bounded = true;
+      for (unsigned i = 0; i < 5000; ++i) {
+        ++repeated.token;
+        bounded &= repeat_response();
+        bounded &= queued.size() == 2 && queued.front().tx.slot == 5;
+      }
+      CHECK(bounded && queued.back().frame[26] == repeated.token, "5000 ADDBAs retain one reply and one live slot");
+      queued.clear();
+      queued.resize(4000);
+      for (auto &f : queued) f.data = true;
+      std::deque<be201::WaitFrame> backlog(200);
+      unsigned bulk_wait = 200;
+      be201::requeue_agg_wait(queued, backlog, bulk_wait, nullptr);
+      CHECK(queued.size() == 4200 && be201::mgmt_room(queued) &&
+            be201::queue_rx_ba(queued, d, sizeof(d), 6) && queued.size() == 4201 &&
+            !queued.front().data && !std::memcmp(queued.front().frame.data(), d, sizeof(d)),
+            "legacy queue merge leaves DELBA room at the front of 4200 data frames");
+      repeated.peer[0] ^= 0x02; // Keep replies distinct from the DELBA.
+      for (unsigned i = 1; i <= be201::kMgmtQueueReserve + 1; ++i) {
+        repeated.peer[5] = static_cast<uint8_t>(i);
+        bounded &= repeat_response() == (i < be201::kMgmtQueueReserve);
+      }
+      CHECK(bounded && queued.size() == 4200 + 64 && !be201::mgmt_room(queued),
+            "internal management traffic remains bounded at 64 after a legacy merge");
+      queued.clear();
+      queued.resize(be201::kMgmtQueueReserve);
+      for (auto &e : queued) e.internal_mgmt = true;
+      CHECK(!be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 6) &&
+            be201::queue_rx_ba(queued, d, sizeof(d), 6, true) &&
+            be201::queue_rx_ba(queued, d, sizeof(d), 6, true) &&
+            queued.size() == be201::kMgmtQueueReserve + 1 && queued.front().rx_ba_tid == 6 &&
+            queued.front().frame == std::vector<uint8_t>(d, d + sizeof(d)),
+            "full reserve rejects ADDBA replies but retains one critical recipient DELBA per peer/TID");
+      awdl::build_delba(d, phone, pc, bss, 0, false, 10);
+      request.tid = 0;
+      awdl::build_addba_response(acceptance, request, pc, 11, false, awdl::kAddbaDeclined);
+      queued.pop_front();
+      CHECK(be201::queue_rx_ba(queued, d, sizeof(d), 0, true) &&
+            !be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 0) &&
+            queued.size() == be201::kMgmtQueueReserve + 1 && queued.front().critical_delba &&
+            !queued.front().superseded && !queued.front().ends_ba &&
+            queued.front().frame == std::vector<uint8_t>(d, d + sizeof(d)),
+            "failed decline preserves the unsent recipient DELBA");
+      be201::cancel_non_critical_rx_ba(queued, phone, 0);
+      CHECK(queued.front().critical_delba && !queued.front().superseded,
+            "response cancellation preserves queued critical DELBA");
+      queued.front().tx.slot = 2;
+      be201::cancel_non_critical_rx_ba(queued, phone, 0);
+      CHECK(queued.front().critical_delba && !queued.front().superseded && queued.front().tx.slot == 2,
+            "response cancellation preserves in-flight critical DELBA");
+      queued.pop_front();
+      queued.pop_back();
+      awdl::build_addba_response(acceptance, request, pc, 12, false, 0);
+      CHECK(be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 0), "old acceptance fills last slot");
+      queued.back().tx.slot = 3;
+      {
+        auto full = queued;
+        auto renegotiated = request;
+        ++renegotiated.ssn;
+        struct { uint8_t valid = 1; uint32_t rx_ba_gen = 1; } session;
+        if (!be201::rx_ba_params_match(request.token, request.ssn, request.window,
+                                       renegotiated.token, renegotiated.ssn, renegotiated.window))
+          be201::close_rx_ba_tid(session, request.tid); // REMOVE succeeded, ADD failed.
+        awdl::build_addba_response(acceptance, renegotiated, pc, 13, false, awdl::kAddbaDeclined);
+        CHECK(!session.valid && !be201::queue_rx_ba(full, acceptance, sizeof(acceptance), request.tid) &&
+              full.size() == 64 && full.back().frame[27] == 0 && full.back().tx.slot == 3 &&
+              full.back().superseded, "unqueued decline after failed ADD prevents old success retry on TX failure");
+      }
+      auto replacement = request;
+      ++replacement.token;
+      awdl::build_addba_response(acceptance, replacement, pc, 13, false, 0);
+      CHECK(!be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 0),
+            "full management queue cannot replace in-flight acceptance");
+      CHECK(queued.size() == 64 && queued.back().tx.slot == 3 && queued.back().superseded,
+            "new firmware session prevents retry of obsolete acceptance even without room for its reply");
+      queued.back().tx.slot = -1;
+      be201::cancel_non_critical_rx_ba(queued, request.peer, 0);
+      CHECK(queued.size() == 63, "obsolete unsent acceptance is erased");
+      request.tid = 6;
+      queued.clear();
+      {
+        // --tx-window 1. B replaces its reply before every free slot, including
+        // the tick when A's failed DELBA becomes eligible for retransmission.
+        auto b = request;
+        b.peer[1] ^= 1;
+        // Normal replies also retain FIFO position through retry backoff.
+        queued.emplace_back().data = true;
+        awdl::build_addba_response(acceptance, request, pc, 1, false, 0);
+        CHECK(be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), request.tid), "queue normal A reply");
+        unsigned sent_normal = 0;
+        for (unsigned tick = 1; tick <= 4; ++tick) {
+          awdl::build_addba_response(acceptance, b, pc, tick, false, 0);
+          CHECK(be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), b.tid), "queue normal B reply");
+          for (auto &f : queued) {
+            if (!f.tx.ready(tick)) continue;
+            if (be201::matches_rx_ba(f, phone, request.tid) && ++sent_normal == 1) f.tx.next_us = 3;
+            else f.tx.acked = true;
+            break; // --tx-window 1
+          }
+          be201::retire_finished(queued);
+          CHECK(sent_normal == (tick < 3 ? 1u : 2u) && !queued.empty() && queued.back().data,
+                "normal A wins first and retry slots ahead of continuous B replies and client data");
+        }
+        queued.clear();
+        be201::RecipientDelbas retry;
+        CHECK(be201::queue_rx_ba(queued, d, sizeof(d), 0, true), "queue A's critical DELBA");
+        unsigned sent_a = 0;
+        for (unsigned tick = 1; tick <= 4; ++tick) {
+          awdl::build_addba_response(acceptance, b, pc, tick, false, 0);
+          CHECK(be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), b.tid), "new B reply each tick");
+          for (auto &f : queued) {
+            if (!f.tx.ready(tick)) continue;
+            ++f.tx.attempts;
+            if (be201::matches_rx_ba(f, phone, 0) && ++sent_a == 1) f.tx.next_us = 3;
+            else f.tx.acked = true;
+            break;
+          }
+          be201::retire_finished(queued);
+          CHECK(sent_a == (tick < 3 ? 1u : 2u) && retry.defer_addba(queued, phone, 0) == (tick < 3),
+                "A wins first slot and first retry slot despite continuous B responses");
+        }
+        queued.clear();
+      }
+      for (size_t i = 0; i < be201::kCriticalDelbaLimit; ++i) {
+        if (i == 56) {
+          auto batch = queued;
+          unsigned admitted = 0;
+          for (uint8_t victim : {80, 81}) {
+            if (!be201::rx_ba_admit_room(batch)) continue;
+            ++admitted;
+            const uint8_t addr[6] = {2, 0, 0, 0, 0, victim};
+            pending.record(addr, 0x1f);
+            pending.drain(peers, [&](const uint8_t *peer, uint8_t t) {
+              uint8_t delba[awdl::kDelbaLength];
+              awdl::build_delba(delba, peer, pc, bss, t, false, 14);
+              CHECK(be201::queue_rx_ba(batch, delba, sizeof(delba), t, true), "queue each eviction DELBA");
+            });
+          }
+          CHECK(admitted == 1 && batch.size() == 61, "first five-TID eviction blocks second ADDBA in same batch");
+          bool latched = false;
+          CHECK(!be201::setup_queue_ready(batch, phone, latched) && latched,
+                "TX setup waits for DELBA capacity and retains the request");
+          batch.resize(56);
+          CHECK(!be201::setup_queue_ready(batch, phone, latched), "eight slots cover eviction alone");
+          batch.resize(33);
+          CHECK(!be201::setup_queue_ready(batch, phone, latched), "31 slots cannot cover a full peer switch");
+          batch.resize(32);
+          CHECK(be201::setup_queue_ready(batch, phone, latched), "32 slots cover eviction and all TLC retirements");
+          struct SwitchPeer {
+            bool used = true, tlc_active = true;
+            uint8_t addr[6] = {2}, valid = 0xff;
+            unsigned last_us = 0;
+          } pool[4];
+          for (unsigned j = 0; j < 4; ++j) {
+            pool[j].addr[5] = static_cast<uint8_t>(90 + j);
+            pool[j].last_us = j;
+          }
+          const int keep = be201::eviction_slot(pool, false, 1);
+          CHECK(keep == 0 && pending.record(pool[0].addr, pool[0].valid), "evict oldest RX peer");
+          pool[0].addr[5] = 100;
+          pool[0].valid = 0;
+          pool[0].tlc_active = false;
+          unsigned stale[4]{};
+          const unsigned count = be201::tlc_slots_to_retire(pool, keep, stale, 4);
+          CHECK(count == 3, "all other TLC stations retire in one setup");
+          for (unsigned j = 0; j < count; ++j) {
+            auto &p = pool[stale[j]];
+            const be201::RxBaSnapshot saved{p.valid, p.valid};
+            p.valid = 0; // All BAID restores failed.
+            CHECK(pending.record(p.addr, saved.lost_tids(p.valid)), "record stale TLC losses");
+          }
+          pending.drain(pool, [&](const uint8_t *peer, uint8_t t) {
+            uint8_t delba[awdl::kDelbaLength];
+            awdl::build_delba(delba, peer, pc, bss, t, false, 15);
+            CHECK(be201::queue_rx_ba(batch, delba, sizeof(delba), t, true), "queue full switch DELBA");
+          });
+          CHECK(batch.size() == be201::kCriticalDelbaLimit, "all 32 switch notices fit without loss");
+        }
+        CHECK(be201::rx_ba_admit_room(queued) == (i <= be201::kCriticalDelbaLimit - 8),
+              "new station needs eight free recipient DELBA slots");
+        d[9] = static_cast<uint8_t>(i);
+        CHECK(be201::queue_rx_ba(queued, d, sizeof(d), 0, true), "fill critical reserve");
+      }
+      CHECK(be201::mgmt_room(queued) && be201::queue_rx_ba(queued, d, sizeof(d), 0, true),
+            "full critical reserve allows unsent replacement and leaves normal slots free");
+      CHECK(queued.front().frame[9] == 0 && queued.back().frame[9] == be201::kCriticalDelbaLimit - 1,
+            "critical DELBAs stay FIFO");
+      queued.back().tx.slot = 1;
+      CHECK(!be201::queue_rx_ba(queued, d, sizeof(d), 0, true) && !queued.back().superseded &&
+            queued.size() == be201::kCriticalDelbaLimit, "in-flight DELBA still counts against hard limit");
+      for (int slot : {-1, 3}) {
+        auto full = queued;
+        be201::RecipientDelbas retry;
+        awdl::build_addba_response(acceptance, request, pc, 16, false, 0);
+        CHECK(be201::queue_rx_ba(full, acceptance, sizeof(acceptance), 6), "accept before TLC stall");
+        full.back().tx.slot = slot;
+        const auto send = [&](const uint8_t *addr, uint8_t t) {
+          uint8_t frame[awdl::kDelbaLength];
+          awdl::build_delba(frame, addr, pc, bss, t, false, 17);
+          return be201::queue_rx_ba(full, frame, sizeof(frame), t, true);
+        };
+        const be201::RxBaSnapshot stalled{0x41, 0x41};
+        peers[0].valid = 1; // Stall recovery restored TID 0 only.
+        CHECK(pending.record(phone, stalled.lost_tids(peers[0].valid)), "record failed TLC restore");
+        pending.drain(peers, [&](const uint8_t *addr, uint8_t t) { retry.submit(full, addr, t, send); });
+        CHECK(full.size() == queued.size() + (slot >= 0) &&
+              (slot < 0 || (full.back().superseded && full.back().tx.slot == slot)),
+              "saturated critical queue cancels stale ADDBA success immediately");
+        retry.submit(full, phone, 6, send);
+        retry.flush(send);
+        CHECK(retry.defer_addba(full, phone, 6), "defer renegotiation while teardown is pending");
+        full.pop_front();
+        retry.flush(send);
+        constexpr auto last = be201::kCriticalDelbaLimit - 1;
+        CHECK(full[last].critical_delba && be201::matches_rx_ba(full[last], phone, 6) &&
+              retry.defer_addba(full, phone, 6), "first free slot delivers the failed TID teardown");
+        full[last].tx.slot = 4;
+        CHECK(retry.defer_addba(full, phone, 6), "in-flight DELBA still gates renegotiation");
+        full.erase(full.begin() + last);
+        CHECK(!retry.defer_addba(full, phone, 6) && be201::queue_rx_ba(full, acceptance, sizeof(acceptance), 6),
+              "renegotiate after teardown completion");
+        retry.flush(send);
+        CHECK(!retry.defer_addba(full, phone, 6) && !full.back().critical_delba && !full.back().superseded &&
+              be201::matches_rx_ba(full.back(), phone, 6), "no duplicate teardown clobbers the new session");
+      }
       be201::BaRxEventQueue<awdl::AddbaRequest> events;
       decltype(events)::Event ev{};
       events.push_addba(request);
@@ -2848,6 +4409,27 @@ void IwxRxTest::send_release(IwxDevice &dev, bool bar, uint16_t nssn) {
 }
 
 void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
+  {
+    auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
+    dev->_card.bz = true;
+    dev->_mac_added = true;
+    dev->_nic_locks = 1;
+    dev->_fw_error = true;
+    auto &p = dev->_bz_peers[0];
+    p.used = true;
+    p.addr[0] = 2;
+    p.valid = 1;
+    p.baid[0] = 3;
+    p.token[0] = 1;
+    p.ssn[0] = 99;
+    p.window[0] = 64;
+    dev->open_rx_reorder(3, 109, 64, RxReorder::kAwdlTimeoutUs);
+    uint16_t head = 0, window = 0;
+    CHECK(!dev->add_rx_ba(p.addr, 0, 120, 32, 2) && dev->_nic_locks == 1 &&
+          p.valid == 1 && p.baid[0] == 3 && p.token[0] == 1 && p.ssn[0] == 99 && p.window[0] == 64 &&
+          dev->_reorder.session_state(3, head, window) && head == 109 && window == 64,
+          "non-BE201 Bz keeps the original RX agreement and reorder head on failed REMOVE");
+  }
   for (bool bar : {false, true}) {
     auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
     std::vector<uint16_t> delivered;
@@ -2862,12 +4444,8 @@ void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
       dev->handle_mpdu(bytes.data(), bytes.size(), false);
     };
 
-    // Non-BE201 MLD proceeds with local close even when REMOVE fails.
+    // Simulate successful removal before a replacement ADD reuses the BAID.
     dev->open_rx_reorder(3, 109, 64, RxReorder::kAwdlTimeoutUs);
-    dev->_nic_locks = 1;
-    dev->_fw_error = true;
-    CHECK(dev->bz_baid_remove(3, 0, 1) != 0, "AWDL REMOVE fails offline");
-    dev->_fw_error = false;
     dev->close_rx_reorder(3);
 
     // Firmware still reports the old session while ADD waits for its response.
@@ -2966,9 +4544,9 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
         dev->_reorder.session_state(3, head, window) && head == 102,
         "reused BAID accepts the same sequence numbers independently");
 
-  const auto recycle = [&](uint16_t start, uint16_t buffered, uint16_t deferred, uint16_t next) {
+  const auto recycle = [&](uint16_t start, uint16_t buffered, uint16_t deferred, uint16_t next, uint16_t size) {
     delivered.clear();
-    dev->open_rx_reorder(3, start, 64, RxReorder::kAwdlTimeoutUs);
+    dev->open_rx_reorder(3, start, size, RxReorder::kAwdlTimeoutUs);
     receive(buffered, start);
     CHECK(delivered.empty() && dev->_deferred_rx.empty(), "missing head holds the first MPDU");
     dev->_cmd_depth = 1;
@@ -2977,7 +4555,7 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
           "BAID REMOVE wait defers the second MPDU");
     uint16_t final_ssn = 0, final_window = 0;
     CHECK(dev->close_rx_reorder(3, &final_ssn, &final_window) &&
-          final_ssn == next && final_window == 64 && delivered.empty(),
+          final_ssn == next && final_window == size && delivered.empty(),
           "TLC snapshot includes REMOVE-time MPDUs before close flushes the window");
     dev->open_rx_reorder(3, final_ssn, final_window, RxReorder::kAwdlTimeoutUs, true);
     dev->_cmd_depth = 0;
@@ -2995,8 +4573,23 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
     CHECK(delivered == std::vector<uint16_t>({buffered, deferred, next}),
           "restored session delivers the next MPDU immediately");
   };
-  recycle(99, 100, 101, 102);
-  recycle(4094, 4095, 0, 1);
+  recycle(99, 100, 101, 102, 64);
+  recycle(4094, 4095, 0, 1, 64);
+  recycle(4094, 4095, 0, 1, 48);
+
+  dev->close_rx_reorder(3);
+  delivered.clear();
+  dev->open_rx_reorder(3, 99, 64);
+  receive(100, 99);
+  dev->_cmd_depth = 1;
+  const uint64_t rm_seq = dev->_deferred_rx_seq;
+  receive(101, 0, 0, IWX_RX_REORDER_DATA_INVALID_BAID);
+  CHECK(delivered.empty() && dev->_deferred_rx.size() == 1 && dev->_deferred_rx.front().seq > rm_seq,
+        "only non-BAID SN 101 follows REMOVE in the same poll");
+  dev->close_rx_reorder(3, nullptr, nullptr, UINT64_MAX, rm_seq);
+  dev->_cmd_depth = 0;
+  dev->deliver_deferred();
+  CHECK(delivered == std::vector<uint16_t>({100, 101}), "REMOVE flushes SN 100 before non-BAID SN 101");
 
   // Failed REMOVE with no RX before the ADD reply, with and without BAID reuse.
   const auto replace = [&](uint8_t old_baid, bool late_old, const std::vector<uint16_t> &expected) {
@@ -3026,8 +4619,8 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
           "STA replacement has only post-ADD deferred RX");
     dev->sta_commit_rx_ba(0, 3, 101, 64, true, old_baid);
     if (late_old) {
-      CHECK(!dev->_reorder.is_open(old_baid) && !pending.empty() &&
-            pending.back().cancelled && !pending.back().raw,
+      CHECK(!dev->_reorder.is_open(old_baid) && pending.size() == 3 &&
+            pending.back().raw && pending.back().seq == dev->_last_cmd_rx_seq + 1,
             "STA replacement consumes late old-BAID RX before deferred delivery");
     }
     dev->deliver_deferred();
@@ -3038,6 +4631,42 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
   replace(3, false, {100, 101});
   replace(4, false, {100, 101});
   replace(4, true, {99, 100, 101});
+
+  dev->close_rx_reorder(3);
+  delivered.clear();
+  dev->open_rx_reorder(3, 100, 64);
+  dev->_cmd_depth = 1;
+  dev->handle_frame_release(5, 1);
+  dev->retire_deferred_rx_baid(5, dev->_deferred_rx_seq);
+  receive(50, 51, 0, 4);
+  const auto prefix = dev->_deferred_rx_seq;
+  for (uint16_t sn = 100; sn < 612; ++sn) receive(sn, sn + 1);
+  receive(60, 61, 0, 4);
+  const auto suffix = dev->_deferred_rx_seq;
+  const auto &queue = dev->_deferred_rx;
+  CHECK(queue.size() == 515 && queue.front().cancelled, "REMOVE has 512 raw MPDUs and a retired release");
+  dev->close_rx_reorder(3);
+  CHECK(queue.size() == 514 && queue.front().seq == prefix && queue.back().seq == suffix &&
+        std::none_of(queue.begin(), queue.end(), [](const auto &d) { return d.cancelled; }) &&
+        std::all_of(queue.begin() + 1, queue.end() - 1, [](const auto &d) { return !d.raw && !d.seq; }),
+        "REMOVE frees all replay slots and preserves the original RX boundary and survivor sequences");
+  const auto notifications = dev->_reorder.stats().notifications;
+  for (uint16_t sn = 701; sn < 1211; sn += 2) {
+    receive(sn, sn - 1);
+    send_release(*dev, false, sn + 1);
+  }
+  CHECK(queue.size() == 1024 && queue[514].raw && queue.back().release && queue.back().seq == suffix + 510,
+        "ADD poll fits 255 new MPDUs and FRAME_RELEASE pairs up to the queue limit");
+  dev->open_rx_reorder(3, 700, 64, RxReorder::kStaTimeoutUs, false, suffix);
+  dev->_cmd_depth = 0;
+  dev->deliver_deferred();
+  std::vector<uint16_t> expected{50};
+  for (uint16_t sn = 100; sn < 612; ++sn) expected.push_back(sn);
+  expected.push_back(60);
+  for (uint16_t sn = 701; sn < 1211; sn += 2) expected.push_back(sn);
+  CHECK(queue.empty() && delivered == expected && dev->_reorder.stats().notifications == notifications + 255 &&
+        dev->_reorder.session_state(3, head, window) && head == 1210,
+        "all old and new MPDUs arrive in order and every new release advances the reused BAID");
 }
 
 void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
@@ -3070,8 +4699,7 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
       dev->_cmd_depth = 1;
       release(150);
       dev->close_rx_reorder(3);
-      CHECK(dev->_deferred_rx.size() == 1 && dev->_deferred_rx.front().cancelled &&
-            !dev->_deferred_rx.front().release, "BAID retirement marks the pending notification cancelled");
+      CHECK(dev->_deferred_rx.empty(), "BAID retirement immediately removes the replayed notification");
       ro.open(3, 10, 64);
       dev->_cmd_depth = 0;
       dev->deliver_deferred();
@@ -3096,12 +4724,12 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
       CHECK(!dev->sta_remove_rx_ba(0) && dev->_sta_ba_tids == 1 && dev->_sta_baid[0] == old,
             "failed REMOVE leaves the original TID open");
       dev->sta_commit_rx_ba(0, 3, 99, 64, dev->_sta_ba_tids & 1, dev->_sta_baid[0]);
-      // Reusing the old BAID inserts the reordered output before the cancelled
-      // MPDU. A different BAID leaves the MPDU in place for plain delivery.
+      // Only reuse replays the MPDU and release during close. Otherwise
+      // open invalidates the new BAID's old RX for plain delivery.
       const auto &pending = dev->_deferred_rx;
-      CHECK(pending.size() == (old == 3 ? 3u : 2u) && !pending.front().raw &&
-            !pending.front().cancelled && pending.back().cancelled && !pending.back().release &&
-            (old == 3 ? pending[1].cancelled && !pending[1].raw : !ro.session_state(old, head, window)),
+      CHECK(pending.size() == (old == 3 ? 1u : 2u) && !pending.front().raw &&
+            !pending.front().cancelled && !pending.back().release &&
+            (old == 3 ? !pending.front().seq : pending.back().cancelled && !ro.session_state(old, head, window)),
             "ADD retires the previous session and invalidates queued RX for its allocated BAID");
       dev->_cmd_depth = 0;
       dev->deliver_deferred();
@@ -3115,7 +4743,7 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
       dev->handle_mpdu(bytes.data(), bytes.size(), false);
       release(101);
       dev->sta_commit_rx_ba(0, 3, 99, 64, true, 3);
-      CHECK(pending.size() == 3 && pending[0].cancelled && pending[1].raw && pending[2].release,
+      CHECK(pending.size() == 2 && pending[0].raw && pending[1].release,
             "STA close leaves post-ADD RX for the reused BAID");
       dev->_cmd_depth = 0;
       dev->deliver_deferred();
@@ -3133,8 +4761,7 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
       dev->handle_frame_release(5, 101);
       CHECK(!dev->late_listener() && dev->bz_peer_remove(0, false) && !peer.used &&
             !ro.session_state(3, head, window) && !ro.session_state(5, head, window) &&
-            dev->_deferred_rx.size() == 2 && dev->_deferred_rx.front().cancelled &&
-            dev->_deferred_rx.back().cancelled, "peer discard retires all failed BAID removals");
+            dev->_deferred_rx.empty(), "peer discard retires all failed BAID removals");
     }
   }
 }
@@ -3184,4 +4811,53 @@ void IwxRxTest::batch(const std::vector<uint8_t> &mpdu) {
   uint16_t head = 0, window = 0;
   CHECK(actions == 1 && delivered == 1 && !ro.stats().dropped_old && dev->_deferred_rx.empty() &&
         ro.session_state(3, head, window) && head == 101, "nested release delivers SN 100 after the batch");
+
+  const auto encoded = [&](unsigned sn, unsigned nssn) {
+    auto frame = mpdu;
+    frame[22] = static_cast<uint8_t>(sn << 4);
+    frame[23] = static_cast<uint8_t>(sn >> 4);
+    return legacy_mpdu(frame, (3u << 24) | (sn << 12) | nssn);
+  };
+  const auto receive = [&](unsigned sn, unsigned nssn) {
+    const auto bytes = encoded(sn, nssn);
+    dev->handle_mpdu(bytes.data(), bytes.size(), false);
+  };
+  iwx_rb_status status{};
+  dev->_rx_stat.va = reinterpret_cast<uint8_t *>(&status);
+  dev->_last_rx_doorbell = 0; // One completion, no MMIO.
+  const auto nested = encoded(102, 103);
+  std::memset(buffers[0], 0, sizeof(buffers[0]));
+  packet(buffers[0], IWX_REPLY_RX_MPDU_CMD, nested.data(), nested.size());
+  std::vector<unsigned> order;
+  dev->set_rx_handler([&](const RxFrame &f) {
+    const unsigned sn = (f.data[22] | (f.data[23] << 8)) >> 4;
+    order.push_back(sn);
+    if (sn == 100 && !dev->_rx_cur) {
+      ++dev->_cmd_depth;
+      status.closed_rb_num = htole16(1);
+      CHECK(dev->poll() == 1, "nested command polls SN 102");
+      --dev->_cmd_depth;
+    }
+  });
+  ro.open(3, 99, 64);
+  receive(100, 99);
+  receive(101, 99);
+  dev->handle_frame_release(3, 102);
+  CHECK(order == std::vector<unsigned>({100, 101, 102}), "nested poll follows the entire direct release");
+
+  for (bool hole_fill : {false, true}) {
+    order.clear();
+    ro.open(3, hole_fill ? 100 : 99, 64);
+    if (!hole_fill) receive(100, 99);
+    receive(101, hole_fill ? 100 : 99);
+    ++dev->_cmd_depth;
+    if (hole_fill) receive(100, 102);
+    else dev->handle_frame_release(3, 102);
+    receive(103, 104);
+    --dev->_cmd_depth;
+    dev->deliver_deferred();
+    CHECK(order == std::vector<unsigned>({100, 101, 103}) && dev->_deferred_rx.empty(),
+          "deferred release or hole fill precedes the next queued MPDU");
+  }
+  dev->_rx_stat = {};
 }

@@ -226,6 +226,18 @@ void test_reorder_session_state() {
   assert(delivered == 0);
   r.close(3);
   assert(delivered == 2);
+
+  r.open(3, 4094, 48);
+  delivered = 0;
+  assert(r.frame(f, (3u << 24) | (4095u << 12) | 4094, false, true, 1));
+  assert(r.session_state(3, head, window) && head == 0 && window == 48);
+  assert(r.frame(f, (3u << 24) | (15u << 12) | 4094, false, true, 2));
+  assert(r.session_state(3, head, window) && head == 16 && window == 48);
+  assert(delivered == 0);
+  r.release(3, 0);
+  assert(delivered == 1);
+  r.release(3, 16);
+  assert(delivered == 2);
 }
 
 void test_radio_json_events() {

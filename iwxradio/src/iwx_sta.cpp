@@ -100,6 +100,7 @@ int IwxDevice::sta_mac_cmd(uint32_t action, bool assoc) {
 }
 
 void IwxDevice::update_dynamic_quota_priority(bool clear) {
+  if (clear || _ll_unsupported) _ll_dirty = false;
   if ((mld_path() && !_be201_txagg) || _fw_error || _ll_unsupported ||
       !_fw.has_capa(IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA))
     return;
@@ -130,6 +131,8 @@ void IwxDevice::update_dynamic_quota_priority(bool clear) {
   if (_ll_awdl_on && !want_awdl) {
     if (!_mac_added || send_ll(0, false) == 0) _ll_awdl_on = false;
     else if (_be201_txagg) {
+      _ll_dirty = true;
+      _ll_retry_us = now_us();
       _log("station: AWDL low-latency quota release refused");
       return;
     }
@@ -137,6 +140,8 @@ void IwxDevice::update_dynamic_quota_priority(bool clear) {
   if (_ll_sta_on && !want_sta) {
     if (!_sta_mac_added || send_ll(kStaMac, false) == 0) _ll_sta_on = false;
     else if (_be201_txagg) {
+      _ll_dirty = true;
+      _ll_retry_us = now_us();
       _log("station: Wi-Fi low-latency quota release refused");
       return;
     }
@@ -159,17 +164,19 @@ void IwxDevice::update_dynamic_quota_priority(bool clear) {
       _log("station: low-latency quota handed to AWDL transfer");
     }
   }
+  if (_ll_unsupported || (_ll_sta_on == want_sta && _ll_awdl_on == want_awdl)) _ll_dirty = false;
 }
 
 void IwxDevice::set_sta_visiting(bool visiting) {
-  if (!_be201_txagg || visiting == _sta_visiting || _fw_error || !nic_lock()) return;
+  if (!_be201_txagg || _fw_error ||
+      !be201::ll_should_update(visiting != _sta_visiting, _ll_dirty, now_us(), _ll_retry_us) || !nic_lock()) return;
   _sta_visiting = visiting;
   update_dynamic_quota_priority();
   nic_unlock();
 }
 
 void IwxDevice::set_awdl_transfer_active(bool active) {
-  if (active == _awdl_transfer_active) return;
+  if (!be201::ll_should_update(active != _awdl_transfer_active, _ll_dirty, now_us(), _ll_retry_us)) return;
   _awdl_transfer_active = active;
   if ((mld_path() && !_be201_txagg) || _fw_error || !_sta_assoc || _sta_shared_binding) return;
   if (!nic_lock()) return;
@@ -913,7 +920,8 @@ bool IwxDevice::sta_remove_rx_ba(unsigned tid) {
     nic_unlock();
     if (!err) {
       /* Buffered frames go up before the BAID can be reused. */
-      close_rx_reorder(_sta_baid[tid]);
+      const uint64_t rm_seq = _last_cmd_rx_seq;
+      close_rx_reorder(_sta_baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
       _sta_ba_tids &= static_cast<uint8_t>(~(1u << tid));
       _sta_baid[tid] = 0xff;
     } else {
@@ -936,7 +944,8 @@ bool IwxDevice::sta_remove_rx_ba(unsigned tid) {
   /* Only forgotten once the firmware confirms (Codex review #23); a failed
    * removal is logged, and a following add still replaces the session. */
   if (ok) {
-    close_rx_reorder(_sta_baid[tid]);
+    const uint64_t rm_seq = _last_cmd_rx_seq;
+    close_rx_reorder(_sta_baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
     _sta_ba_tids &= static_cast<uint8_t>(~(1u << tid));
     _sta_baid[tid] = 0xff;
   } else {
@@ -1226,6 +1235,10 @@ void IwxDevice::sta_leave() {
             _log("station: MLD could not remove Block Ack on TID " + std::to_string(tid) +
                  " (" + std::to_string(e) + ")");
             if (_be201_txagg) listener_require_reset();
+          } else {
+            const uint64_t rm_seq = _last_cmd_rx_seq;
+            close_rx_reorder(_sta_baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
+            _sta_ba_tids &= static_cast<uint8_t>(~(1u << tid));
           }
         }
       }
@@ -1319,6 +1332,8 @@ void IwxDevice::sta_leave() {
     if (_be201_txagg) {
       if (!healthy()) return;
       _ll_sta_on = _ll_awdl_on = false;
+      _ll_dirty = false;
+      _ll_retry_us = 0;
       _sta_session_on = false;
       _sta_session_sent_us = _sta_join_us = 0;
     }
@@ -1419,6 +1434,8 @@ void IwxDevice::sta_leave() {
   _same_chan_probe = false;
   _sta_queue_enabled = _sta_agg_queue_enabled = _sta_agg_active = _sta_assoc = _sta_tlc = _sta_session_prot = _sta_mfp = false;
   _ll_sta_on = _ll_awdl_on = false;
+  _ll_dirty = false;
+  _ll_retry_us = 0;
   _sta_ba_tids = 0;
   std::memset(_sta_baid, 0xff, sizeof(_sta_baid));
   _staq.queued = 0;

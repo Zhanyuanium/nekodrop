@@ -153,6 +153,7 @@ public:
   using AggStats = RadioAggStats;
   const AggStats &agg_stats() const { return _agg_stats; }
   uint32_t rx_ba_session_gen(const uint8_t peer[6]) const;
+  bool rx_ba_open(const uint8_t peer[6], uint8_t tid) const;
   bool rx_ba_open(unsigned tid) const { return tid < 8 && (_ba_tids >> tid) & 1; }
   /* Promiscuous receive on the listener on/off (off while a BA session is open). */
   bool set_promiscuous(bool on);
@@ -530,6 +531,7 @@ private:
   bool _delivering_deferred = false;
   unsigned _cmd_depth = 0;
   unsigned _rx_batch_depth = 0;
+  template<class Operation> void reorder_batch(Operation op);
   void handle_frame_release(uint8_t baid, uint16_t nssn);
   void deliver_deferred();
   RxReorder _reorder;
@@ -657,6 +659,8 @@ private:
   bool _sta_visiting = false;
   bool _awdl_transfer_active = false;
   bool _ll_sta_on = false, _ll_awdl_on = false, _ll_unsupported = false;
+  bool _ll_dirty = false;
+  uint64_t _ll_retry_us = 0;
   bool _ba_station = false;
   uint8_t _ba_tids = 0;
   LegacyBaPeer _legacy_peers[kLegacyBaPeers];
@@ -679,7 +683,7 @@ private:
     bool tx_tlc = false; /* the station has a firmware rate table (TLC) */
     bool tlc_active = false; /* a TLC_MNG_CONFIG was sent; held until STA_REMOVE */
   };
-  static constexpr unsigned kBzPeers = 4;
+  static constexpr unsigned kBzPeers = be201::kBzPeers;
   /* Ma: peers from station 4, since 2 is the monitor (broadcast) station and
    * a peer on it replaced that entry, so the firmware matched no iPhone frame
    * to a station (hardware, 7E40, 2026-12-01). Bz keeps its numbering. */

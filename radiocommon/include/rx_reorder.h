@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Host-side Block Ack receive reordering, after Linux iwlwifi's
  * iwl_mvm_reorder()/iwl_mvm_release_frames(): the firmware acknowledges an
@@ -40,6 +40,7 @@ public:
     for (auto &b : _buf) b.reset();
     _pending.clear();
   }
+  bool has_held(unsigned baid) const { return is_open(baid) && _buf[baid]->stored != 0; }
   bool is_open(unsigned baid) const { return baid < kMaxBaid && _buf[baid] != nullptr; }
   /* Window and restart SSN after close() delivers all held frames. */
   bool session_state(unsigned baid, uint16_t &ssn, uint16_t &window) const;
@@ -68,7 +69,7 @@ private:
     uint64_t since = 0;
   };
   struct Buffer {
-    uint16_t head_sn = 0, size = 64;
+    uint16_t head_sn = 0, size = 0, mask = 0;
     uint64_t timeout_us = kTimeoutUs;
     bool valid = false;
     unsigned stored = 0;

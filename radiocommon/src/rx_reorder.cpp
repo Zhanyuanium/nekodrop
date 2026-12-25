@@ -1,6 +1,8 @@
 ﻿// SPDX-License-Identifier: GPL-2.0-only
 #include "rx_reorder.h"
 
+#include <bit>
+
 namespace {
 
 constexpr uint32_t kNssnMask = 0x00000fff, kSnMask = 0x00fff000, kBaidMask = 0x7f000000, kOldSn = 0x80000000;
@@ -55,7 +57,10 @@ void RxReorder::open_now(unsigned baid, uint16_t ssn, uint16_t window, uint64_t 
   b->head_sn = ssn & 0xfff;
   b->size = window ? (window > 1024 ? 1024 : window) : 64;
   b->timeout_us = timeout_us ? timeout_us : kTimeoutUs;
-  b->entries.resize(b->size);
+  // Physical capacity must divide the 4096-SN space even for a 48-frame agreement.
+  const unsigned cap = std::bit_ceil(static_cast<unsigned>(b->size));
+  b->mask = static_cast<uint16_t>(cap - 1);
+  b->entries.resize(cap);
   _buf[baid] = std::move(b);
 }
 
@@ -67,7 +72,7 @@ bool RxReorder::session_state(unsigned baid, uint16_t &ssn, uint16_t &window) co
   if (b.stored) {
     // Search in reverse flush_all() order, including across sequence wrap.
     for (unsigned i = b.size; i > 0; --i) {
-      if (!b.entries[sn_add(b.head_sn, i - 1) % b.size].frames.empty()) {
+      if (!b.entries[sn_add(b.head_sn, i - 1) & b.mask].frames.empty()) {
         ssn = sn_add(b.head_sn, i);
         break;
       }
@@ -194,7 +199,7 @@ bool RxReorder::frame_now(const RxFrame &f, uint32_t reorder_data, bool amsdu, b
     return false;
   }
   /* If sn lies past the current window [head_sn, head_sn + size), shift the
-   * window forward before holding so sn % size never collides with an older
+   * window forward before holding so the slot never collides with an older
    * buffered frame. */
   if (!sn_less_in(sn, sn_add(b.head_sn, b.size), b.size)) {
     release_to(b, sn_add(sn, 1u + 4096u - b.size));
@@ -219,7 +224,7 @@ void RxReorder::expire_now(uint64_t now_us) {
     bool expired = false;
     uint16_t to = b.head_sn;
     for (unsigned i = 0; i < b.size; i++) {
-      const Entry &e = b.entries[sn_add(b.head_sn, i) % b.size];
+      const Entry &e = b.entries[sn_add(b.head_sn, i) & b.mask];
       if (e.frames.empty()) continue;
       if (now_us - e.since <= b.timeout_us) break;
       expired = true;
@@ -234,7 +239,7 @@ void RxReorder::expire_now(uint64_t now_us) {
 }
 
 void RxReorder::hold(Buffer &b, uint16_t sn, const RxFrame &f, bool amsdu, uint64_t now_us) {
-  Entry &e = b.entries[sn % b.size];
+  Entry &e = b.entries[sn & b.mask];
   if (!amsdu && !e.frames.empty()) {
     _stats.dropped_old++;
     return;
@@ -255,7 +260,7 @@ void RxReorder::release_to(Buffer &b, uint16_t nssn) {
     return;
   }
   while (sn_less_in(b.head_sn, nssn, b.size)) {
-    Entry &e = b.entries[b.head_sn % b.size];
+    Entry &e = b.entries[b.head_sn & b.mask];
     b.head_sn = sn_add(b.head_sn, 1);
     if (e.frames.empty()) continue;
     std::vector<Held> out = std::move(e.frames);
@@ -271,7 +276,7 @@ void RxReorder::release_to(Buffer &b, uint16_t nssn) {
 
 void RxReorder::flush_all(Buffer &b) {
   for (unsigned i = 0; i < b.size && b.stored; i++) {
-    Entry &e = b.entries[sn_add(b.head_sn, i) % b.size];
+    Entry &e = b.entries[sn_add(b.head_sn, i) & b.mask];
     std::vector<Held> out = std::move(e.frames);
     e.frames.clear();
     for (const Held &h : out) {

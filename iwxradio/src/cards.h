@@ -31,7 +31,7 @@ struct CardInfo {
    * the rest of the listener after the station associates (docs/BE200.md §6). */
   bool late_listener = false;
   /* #695: detect interactive traffic in either direction. BE201 TX aggregation
-   * uses dynamic airtime sharing, with 300/150 ms AWDL/AP fallback otherwise. */
+   * uses dynamic airtime sharing, with 250/200 ms AWDL/AP fallback otherwise. */
   bool be201_interactive_yield = false;
   bool wait_for_awdl_address = false; /* BE200, and BE201 on Arrow Lake: see IwxDevice::set_address. */
   bool disable_sta_tx_agg = false; /* Keep station ADDBA off independently of the monitor rate. */
