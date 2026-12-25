@@ -39,6 +39,7 @@ static int failures = 0;
 
 struct IwxRxTest {
   static void releases(const std::vector<uint8_t> &mpdu);
+  static void batch(const std::vector<uint8_t> &mpdu);
 };
 
 struct Deferred {
@@ -2362,6 +2363,7 @@ int main(int argc, char **argv) {
     };
     auto f100 = make_qos(100), f101 = make_qos(101), f102 = make_qos(102), f104 = make_qos(104), f105 = make_qos(105);
     IwxRxTest::releases(f100);
+    IwxRxTest::batch(f100);
     // Both STA REMOVE paths can poll a last MPDU before the BAID is recycled.
     for (bool mld : {false, true}) {
       unsigned delivered = 0;
@@ -2757,6 +2759,16 @@ int main(int argc, char **argv) {
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures ? 1 : 0;
 }
+static std::vector<uint8_t> legacy_mpdu(const std::vector<uint8_t> &frame, uint32_t reorder) {
+  std::vector<uint8_t> bytes(IWX_RX_DESC_SIZE_V1 + frame.size());
+  auto *desc = reinterpret_cast<iwx_rx_mpdu_desc *>(bytes.data());
+  desc->status = htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK | IWX_RX_MPDU_RES_STATUS_OVERRUN_OK);
+  desc->mpdu_len = htole16(static_cast<uint16_t>(frame.size()));
+  desc->reorder_data = htole32(reorder);
+  std::memcpy(bytes.data() + IWX_RX_DESC_SIZE_V1, frame.data(), frame.size());
+  return bytes;
+}
+
 void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
   for (bool bar : {false, true}) {
     for (bool release_first : {false, true}) {
@@ -2778,13 +2790,7 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
         else std::memcpy(pkt->data, &normal, size);
         dev->handle_packet(bytes.data(), bytes.size());
       };
-      const size_t offset = dev->gen3() ? sizeof(iwx_rx_mpdu_desc) : IWX_RX_DESC_SIZE_V1;
-      std::vector<uint8_t> bytes(offset + mpdu.size());
-      auto *desc = reinterpret_cast<iwx_rx_mpdu_desc *>(bytes.data());
-      desc->status = htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK | IWX_RX_MPDU_RES_STATUS_OVERRUN_OK);
-      desc->mpdu_len = htole16(static_cast<uint16_t>(mpdu.size()));
-      desc->reorder_data = htole32((3u << 24) | (100u << 12) | 99u);
-      std::memcpy(bytes.data() + offset, mpdu.data(), mpdu.size());
+      const auto bytes = legacy_mpdu(mpdu, (3u << 24) | (100u << 12) | 99u);
 
       auto &ro = dev->_reorder;
       ro.open(3, 99, 64); // Leave a hole so only the release can deliver SN 100.
@@ -2811,6 +2817,93 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
       dev->deliver_deferred();
       CHECK(dev->_deferred_rx.empty() && !empty && ro.session_state(3, head, window) && head == 10,
             "REMOVE cancels deferred release without empty delivery or advancing reused BAID");
+
+      // Exercise a failed firmware REMOVE, then commit the successful ADD
+      // response shared by MLD and legacy. BAID 3 may be reused or reassigned.
+      const uint8_t old = release_first ? 4 : 3;
+      if (old != 3) {
+        ro.close(3);
+        ro.open(old, 10, 64);
+      }
+      dev->_sta_sta_added = true;
+      dev->_sta_ba_tids = 1;
+      dev->_sta_baid[0] = old;
+      dev->_cmd_depth = 1;
+      dev->_fw_error = true;
+      dev->_nic_locks = 1; // Avoid hardware access while send_cmd returns ENXIO.
+      dev->handle_mpdu(bytes.data(), bytes.size(), false);
+      release(120);
+      CHECK(!dev->sta_remove_rx_ba(0) && dev->_sta_ba_tids == 1 && dev->_sta_baid[0] == old,
+            "failed REMOVE leaves the original TID open");
+      dev->sta_commit_rx_ba(0, 3, 99, 64, dev->_sta_ba_tids & 1, dev->_sta_baid[0]);
+      CHECK(dev->_deferred_rx.size() == 2 && !dev->_deferred_rx.front().raw &&
+            dev->_deferred_rx.back().cancelled && (old == 3 || !ro.session_state(old, head, window)),
+            "ADD retires the previous session and invalidates queued RX for its allocated BAID");
+      dev->_cmd_depth = 0;
+      dev->deliver_deferred();
+      CHECK(ro.session_state(3, head, window) && head == 99 && !empty && delivered == 1u + !release_first,
+            "old MPDU bypasses new reorder session and stale release cannot advance it");
+
+      auto &peer = dev->_bz_peers[0];
+      peer.used = true;
+      peer.valid = 0x81;
+      peer.baid[0] = 3;
+      peer.baid[7] = 5;
+      ro.open(5, 99, 64);
+      dev->_cmd_depth = 1;
+      release(101);
+      dev->handle_frame_release(5, 101);
+      CHECK(!dev->late_listener() && dev->bz_peer_remove(0, false) && !peer.used &&
+            !ro.session_state(3, head, window) && !ro.session_state(5, head, window) &&
+            dev->_deferred_rx.size() == 2 && dev->_deferred_rx.front().cancelled &&
+            dev->_deferred_rx.back().cancelled, "peer discard retires all failed BAID removals");
     }
   }
+}
+
+void IwxRxTest::batch(const std::vector<uint8_t> &mpdu) {
+  auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
+  uint64_t free_ring[2]{};
+  uint8_t buffers[2][512]{};
+  dev->_rx_free.va = reinterpret_cast<uint8_t *>(free_ring);
+  dev->_rx_buf_bytes = sizeof(buffers[0]);
+  for (auto &buf : buffers) dev->_rx_bufs.push_back({buf, 0, sizeof(buf)});
+  const auto packet = [](uint8_t *dst, uint8_t cmd, const void *data, size_t size) {
+    auto *pkt = reinterpret_cast<iwx_rx_packet *>(dst);
+    pkt->len_n_flags = htole32(static_cast<uint32_t>(sizeof(pkt->hdr) + size));
+    pkt->hdr.qid = 0x80;
+    pkt->hdr.cmd = cmd;
+    std::memcpy(pkt->data, data, size);
+    return roundup(sizeof(*pkt) + size, IWX_FH_RSCSR_FRAME_ALIGN);
+  };
+  std::vector<uint8_t> mgmt(24);
+  mgmt[0] = 0xd0; // Action frame
+  const auto first = legacy_mpdu(mgmt, 0x7f000000u);
+  const auto second = legacy_mpdu(mpdu, (3u << 24) | (100u << 12) | 99u);
+  const auto next = packet(buffers[0], IWX_REPLY_RX_MPDU_CMD, first.data(), first.size());
+  packet(buffers[0] + next, IWX_REPLY_RX_MPDU_CMD, second.data(), second.size());
+  const iwx_frame_release release{3, 0, htole16(101)};
+  packet(buffers[1], IWX_FRAME_RELEASE, &release, sizeof(release));
+
+  auto &ro = dev->_reorder;
+  ro.open(3, 99, 64);
+  unsigned actions = 0, delivered = 0;
+  dev->set_rx_handler([&](const RxFrame &f) {
+    if (f.len == mgmt.size() && f.data[0] == 0xd0) {
+      ++actions;
+      ++dev->_cmd_depth;
+      dev->handle_rb(1);
+      --dev->_cmd_depth;
+      CHECK(dev->_deferred_rx.size() == 2 && dev->_deferred_rx.front().raw &&
+            dev->_deferred_rx.back().release, "nested release follows SN 100 in hardware order");
+    } else if (actions == 1 && f.len == mpdu.size() && !std::memcmp(f.data, mpdu.data(), f.len)) {
+      ++delivered;
+    }
+  });
+  dev->handle_rb(0);
+  CHECK(!actions && dev->_deferred_rx.size() == 2, "both packets queued before the first callback");
+  dev->deliver_deferred();
+  uint16_t head = 0, window = 0;
+  CHECK(actions == 1 && delivered == 1 && !ro.stats().dropped_old && dev->_deferred_rx.empty() &&
+        ro.session_state(3, head, window) && head == 101, "nested release delivers SN 100 after the batch");
 }

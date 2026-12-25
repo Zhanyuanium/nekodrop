@@ -954,6 +954,8 @@ bool IwxDevice::sta_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window) {
    * (hardware, 2026-11-17: no internet after a while, "connected", every
    * counter clean). Replace it, as the AWDL side does. */
   if (((_sta_ba_tids >> tid) & 1) && !sta_remove_rx_ba(tid) && _be201_txagg) return false;
+  const bool had_old = ((_sta_ba_tids >> tid) & 1) != 0;
+  const uint8_t old_baid = _sta_baid[tid];
   if (use_mld()) {
     const uint8_t ver = cmd_version(IWX_DATA_PATH_GROUP, IWX_RX_BAID_ALLOCATION_CONFIG_CMD);
     if (ver == IWX_FW_CMD_VER_UNKNOWN || ver < 1) return false;
@@ -973,11 +975,7 @@ bool IwxDevice::sta_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window) {
            (err ? " refused (" + std::to_string(err) + ")" : " returned invalid BAID " + std::to_string(baid)));
       return false;
     }
-    _sta_ba_tids |= static_cast<uint8_t>(1u << tid);
-    _sta_baid[tid] = static_cast<uint8_t>(baid);
-    /* The firmware reorders by BAID/NSSN; the host does the same (Linux
-     * iwl_mvm_reorder) so the frames it releases come up in order. */
-    _reorder.open(baid, ssn, window);
+    sta_commit_rx_ba(tid, baid, ssn, window, had_old, old_baid);
     _log("station: Block Ack open (BAID " + std::to_string(baid) + "), tid " + std::to_string(tid) +
          ", window " + std::to_string(window));
     return true;
@@ -1012,10 +1010,19 @@ bool IwxDevice::sta_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window) {
     }
     return false;
   }
+  sta_commit_rx_ba(tid, baid, ssn, window, had_old, old_baid);
+  return true;
+}
+
+void IwxDevice::sta_commit_rx_ba(unsigned tid, unsigned baid, uint16_t ssn, uint16_t window,
+                                 bool had_old, uint8_t old_baid) {
+  // Only a successful ADD supersedes a session whose REMOVE failed.
+  if (had_old) close_rx_reorder(old_baid);
   _sta_ba_tids |= static_cast<uint8_t>(1u << tid);
   _sta_baid[tid] = static_cast<uint8_t>(baid);
+  // The allocated BAID may also have pending RX from a different session.
+  retire_deferred_rx_baid(baid);
   _reorder.open(baid, ssn, window);
-  return true;
 }
 
 bool IwxDevice::sta_he_capable() const {
