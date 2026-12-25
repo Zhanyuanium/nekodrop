@@ -1462,6 +1462,7 @@ bool IwxDevice::stop() {
   for (auto &p : _bz_peers) p = BzPeer{};
   _reorder.clear();
   _deferred_rx.clear();
+  _delivering_deferred = false;
   return clean;
 }
 
@@ -4354,6 +4355,8 @@ int IwxDevice::transmit_on(TxRing &ring, const uint8_t *frame, size_t len, const
 /* ------------------------------------------------------------------ receive */
 
 void IwxDevice::deliver_deferred() {
+  if (_delivering_deferred) return;
+  _delivering_deferred = true;
   while (_cmd_depth == 0 && !_deferred_rx.empty()) {
     DeferredRx d = std::move(_deferred_rx.front());
     _deferred_rx.pop_front();
@@ -4362,6 +4365,7 @@ void IwxDevice::deliver_deferred() {
     if (d.raw) rx_in(d.meta, d.reorder_data, d.amsdu, d.last_subframe);
     else if (_on_rx) _on_rx(d.meta);
   }
+  _delivering_deferred = false;
 }
 
 int IwxDevice::poll() {
@@ -4408,6 +4412,7 @@ int IwxDevice::poll() {
     _rx_inflight.push_back(pos);
     handle_rb(idx);
     _rx_inflight.pop_back();
+    if (_cmd_depth == 0 && !_deferred_rx.empty()) deliver_deferred();
     handled++;
   }
   if (handled) {
@@ -4691,7 +4696,8 @@ void IwxDevice::handle_mpdu(const uint8_t *payload, size_t len, bool rada) {
                   (le32toh(desc->status) >> 24) & 0x1f, (frame[0] & 0x80) ? (frame[24] & 0x0f) : 16u, energy);
     _log(b);
   }
-  if (_cmd_depth) {
+  // A new hardware MPDU always follows pending frames, even in a nested poll.
+  if (be201::should_defer_rx(_cmd_depth, false, !_deferred_rx.empty())) {
     if (_deferred_rx.size() < 1024)
       _deferred_rx.push_back(
           {std::vector<uint8_t>(frame, frame + mpdu_len), f, true, reorder_data, amsdu, last});
@@ -4705,7 +4711,7 @@ void IwxDevice::rx_in(const RxFrame &f, uint32_t reorder_data, bool amsdu, bool 
 }
 
 void IwxDevice::emit_rx(const RxFrame &f) {
-  if (_cmd_depth) {
+  if (be201::should_defer_rx(_cmd_depth, _delivering_deferred, !_deferred_rx.empty())) {
     if (_deferred_rx.size() < 1024)
       _deferred_rx.push_back({std::vector<uint8_t>(f.data, f.data + f.len), f});
     return;

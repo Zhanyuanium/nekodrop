@@ -533,6 +533,8 @@ int main(int argc, char **argv) {
     const bool capture_on = !opt.pcap.empty() && capture.open(opt.pcap);
     if (!opt.pcap.empty()) log_line(capture_on ? "capturing to " + opt.pcap : "cannot write " + opt.pcap);
     uint8_t dev_address[6] = {};
+    uint8_t retired_dev_addr[6] = {};
+    bool have_retired_dev_addr = false;
     bool beacon_heard = false;
     uint64_t tx_held_passive = 0;
     uint8_t peer_seq[16] = {};
@@ -1324,7 +1326,13 @@ int main(int argc, char **argv) {
       return radio::channel_allows_tx(dev.channel(), chan_flags(dev.channel()), beacon_heard, Dev::kCapabilities);
     };
     uint16_t mgmt_seq = 0;
+    const auto clear_closed_ba_warmup = [&](const uint8_t *peer) {
+      if constexpr (std::is_same_v<Dev, IwxDevice>) {
+        if (be201_tx && !dev.rx_ba_open_for_peer(peer)) rx_bulk.on_rx_ba_closed(peer);
+      }
+    };
     const auto queue_recipient_delba = [&](const uint8_t *peer, uint8_t tid) {
+      clear_closed_ba_warmup(peer);
       if (!may_send()) {
         be201::cancel_rx_ba(uq, peer, tid);
         return;
@@ -1476,7 +1484,7 @@ int main(int argc, char **argv) {
       if (yield.paused) {
         if (sta) sta->set_yield(false);
         yield.resumed(t_reset);
-        rx_backlog.yield_resumed_us = t_reset;
+        rx_backlog.on_resume(t_reset);
         if (yield_announced) {
           yield_announced = false;
           log_line("event: wifi-yield off");
@@ -1552,6 +1560,10 @@ int main(int argc, char **argv) {
           const uint8_t *frame = req.payload.data() + rt.length;
           const size_t len = req.payload.size() - rt.length;
           if (len < 10) continue;
+          if (be201::is_retired_tx_sa(have_retired_dev_addr, retired_dev_addr, frame, len)) {
+            uq_dropped++;
+            continue;
+          }
           TxRate rate;
           const bool unicast = !(frame[4] & 1);
           const bool data = (frame[0] & 0x0c) == 0x08;
@@ -1732,17 +1744,17 @@ int main(int argc, char **argv) {
           }
           if (updated) std::memcpy(dev_address, req.payload.data(), 6);
           if (had_addr && mac_changed && updated) {
+            std::memcpy(retired_dev_addr, prev_addr, 6);
+            have_retired_dev_addr = true;
             // In-flight frames keep their slots until status, but cannot retry.
             for (auto &f : uq) {
-              if (f.rx_ba_tid >= 0 || (f.frame.size() >= 16 &&
-                                      std::memcmp(f.frame.data() + 10, prev_addr, 6) == 0)) {
+              if (f.rx_ba_tid >= 0 || be201::is_retired_tx_sa(true, prev_addr, f.frame.data(), f.frame.size())) {
                 f.superseded = true;
                 if (f.tx.slot < 0) f.tx.abandon = true;
               }
             }
             for (auto it = mcastq.begin(); it != mcastq.end();) {
-              if (it->frame.size() >= 16 &&
-                  std::memcmp(it->frame.data() + 10, prev_addr, 6) == 0) {
+              if (be201::is_retired_tx_sa(true, prev_addr, it->frame.data(), it->frame.size())) {
                 it = mcastq.erase(it);
               } else {
                 ++it;
@@ -1777,6 +1789,7 @@ int main(int argc, char **argv) {
               dev.remove_rx_ba(ev.delba_tid, ev.delba_peer);
             else
               dev.remove_rx_ba(ev.delba_tid);
+            clear_closed_ba_warmup(ev.delba_peer);
             continue;
           }
           const awdl::AddbaRequest &r = ev.addba;
@@ -2233,7 +2246,7 @@ int main(int argc, char **argv) {
           if (yield.paused && !sta->yielded()) {
             yield.resumed(t);
             be201_yield_starter.reset_window(t);
-            rx_backlog.yield_resumed_us = t;
+            rx_backlog.on_resume(t);
           }
           const auto &sp = dev.sta_params();
           /* Not on a Wi-Fi 6 (HE) link for AX203 LINK_CONFIG pause (#96);
@@ -2316,11 +2329,11 @@ int main(int argc, char **argv) {
           if (a == sta_yield::Action::Pause && !sta->set_yield(true)) {
             yield.refused(t);
             be201_yield_starter.reset_window(t);
-            rx_backlog.yield_resumed_us = t;
+            rx_backlog.on_resume(t);
             a = sta_yield::Action::None;
           } else if (a == sta_yield::Action::Resume) {
             be201_yield_starter.reset_window(t);
-            rx_backlog.yield_resumed_us = t;
+            rx_backlog.on_resume(t);
             sta->set_yield(false);
           }
           if (a != sta_yield::Action::None) {
