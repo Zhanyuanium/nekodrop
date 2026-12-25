@@ -2301,6 +2301,22 @@ int main(int argc, char **argv) {
       slots = {};
       slots.submit(counted, 3, &uq.emplace_back().tx, missing, gave_up);
       CHECK(counted.scans == 3 && slots.inflight() == 1, "multicast and listener reset leave no stale owners");
+      auto &tx = uq.front().tx;
+      slots.release(tx);
+      slots.release(tx);
+      CHECK(tx.slot == -1 && !slots.inflight(), "double release cannot consume another slot credit");
+      CHECK(!slots.submit(counted, -1, &tx, missing, gave_up) &&
+            !slots.submit(counted, 256, &tx, missing, gave_up) && tx.slot == -1 && !slots.inflight(),
+            "out-of-range slots cannot acquire ownership");
+    }
+    {
+      struct Mcast { uint64_t queued_us; };
+      std::deque<Mcast> mcastq{{1}, {100}, {101}, {201}};
+      CHECK(be201::expire_passive_mcast(mcastq, 200, 100) == 2 &&
+            mcastq.size() == 2 && mcastq.front().queued_us == 101,
+            "passive multicast drops only expired frames including the hold boundary");
+      CHECK(!be201::expire_passive_mcast(mcastq, 99, 100) && mcastq.size() == 2,
+            "passive multicast keeps frames queued after the sampled time");
     }
     for (bool a_first : {false, true}) {
       using namespace be201;
@@ -2378,6 +2394,8 @@ int main(int argc, char **argv) {
       CHECK(!waiting && !refreshed && activity.peer_burst_us == start + 600000 &&
             !switch_to_b(start + 620000) && !switch_to_b(start + 1099999) && switch_to_b(start + 1100000),
             "B waits 500 ms from A's backlog refresh even after A drains");
+      activity.submitted(start + 1200000, waiting, true);
+      CHECK(!waiting, "submission with an empty backlog cannot wrap the bulk count");
     }
     {
       using namespace be201;
@@ -3360,7 +3378,13 @@ int main(int argc, char **argv) {
       queued.pop_back();
       awdl::build_addba_response(acceptance, request, pc, 12, false, 0);
       CHECK(be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 0), "old acceptance fills last slot");
+      CHECK(be201::rx_ba_admit_room(queued) && !be201::rx_ba_response_room(queued, request.peer, 1) &&
+            !be201::rx_ba_response_room(queued, pc, 0) && be201::rx_ba_response_room(queued, request.peer, 0),
+            "full normal reserve requires an unsent response for the same peer and TID");
       queued.back().tx.slot = 3;
+      CHECK(!be201::rx_ba_response_room(queued, request.peer, 0) && !queued.back().superseded,
+            "preflight leaves an in-flight acceptance intact when no response fits");
+      // Direct callers still cancel stale retries defensively if enqueue fails.
       {
         auto full = queued;
         auto renegotiated = request;
@@ -4409,12 +4433,21 @@ void IwxRxTest::send_release(IwxDevice &dev, bool bar, uint16_t nssn) {
 }
 
 void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
-  {
-    auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
+  enum class Remove { Be201Rejected, FirmwareDown, QueueFull, BzRejected };
+  for (auto outcome : {Remove::Be201Rejected, Remove::FirmwareDown, Remove::QueueFull, Remove::BzRejected}) {
+    bool add_attempted = false;
+    auto dev = std::make_unique<IwxDevice>([&](const std::string &line) {
+      if (line.find("BAID add refused") != std::string::npos) add_attempted = true;
+    });
+    dev->_be201_txagg = outcome == Remove::Be201Rejected;
     dev->_card.bz = true;
     dev->_mac_added = true;
     dev->_nic_locks = 1;
-    dev->_fw_error = true;
+    dev->_open = true;
+    dev->_fw_error = outcome == Remove::FirmwareDown;
+    dev->_cmd_slots.resize(2);
+    dev->_cmdq.count = 2;
+    dev->_cmdq.queued = 1; // Force ENOSPC on any real submission, including the retry.
     auto &p = dev->_bz_peers[0];
     p.used = true;
     p.addr[0] = 2;
@@ -4425,10 +4458,40 @@ void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
     p.window[0] = 64;
     dev->open_rx_reorder(3, 109, 64, RxReorder::kAwdlTimeoutUs);
     uint16_t head = 0, window = 0;
-    CHECK(!dev->add_rx_ba(p.addr, 0, 120, 32, 2) && dev->_nic_locks == 1 &&
-          p.valid == 1 && p.baid[0] == 3 && p.token[0] == 1 && p.ssn[0] == 99 && p.window[0] == 64 &&
-          dev->_reorder.session_state(3, head, window) && head == 109 && window == 64,
-          "non-BE201 Bz keeps the original RX agreement and reorder head on failed REMOVE");
+    dev->_last_cmd_rx_seq = 7;
+    if (outcome == Remove::Be201Rejected || outcome == Remove::BzRejected) {
+      auto &slot = dev->_cmd_slots.front();
+      slot.pending = slot.want_resp = true;
+      std::vector<uint8_t> reply(sizeof(iwx_rx_packet));
+      auto *pkt = reinterpret_cast<iwx_rx_packet *>(reply.data());
+      pkt->len_n_flags = htole32(sizeof(pkt->hdr));
+      pkt->hdr.qid = IWX_DQA_CMD_QUEUE;
+      pkt->hdr.group_id = IWX_DATA_PATH_GROUP | IWX_CMD_FAILED_MSK;
+      pkt->hdr.cmd = IWX_RX_BAID_ALLOCATION_CONFIG_CMD;
+      dev->_deferred_rx_seq = 12;
+      dev->handle_packet(reply.data(), reply.size());
+      dev->_deferred_rx_seq = 13;
+      const int result = dev->take_cmd_response(slot, nullptr);
+      CHECK(!slot.pending && result == IwxDevice::kBaidRejected && dev->_last_cmd_rx_seq == 12,
+            "failed BAID reply captures its own RX boundary");
+      CHECK(dev->retire_bz_rx_ba_for_add(p, 0, result) == (outcome == Remove::BzRejected),
+            "only other Bz cards retry ADD after explicit firmware rejection");
+      dev->_cmdq.queued = 1;
+    }
+    if (outcome != Remove::Be201Rejected) {
+      CHECK(!dev->add_rx_ba(p.addr, 0, 120, 32, 2) && dev->_nic_locks == 1,
+            "failed firmware commands reject replacement and balance the NIC lock");
+    }
+    dev->_open = false;
+    if (outcome != Remove::BzRejected) {
+      CHECK(!add_attempted && p.valid == 1 && p.baid[0] == 3 && p.token[0] == 1 &&
+            p.ssn[0] == 99 && p.window[0] == 64 &&
+            dev->_reorder.session_state(3, head, window) && head == 109 && window == 64,
+            "BE201 rejection or unsubmitted REMOVE preserves the RX agreement and reorder head");
+    } else {
+      CHECK(add_attempted && !p.valid && !dev->_reorder.is_open(3),
+            "other Bz cards close local reorder and retry ADD after explicit rejection");
+    }
   }
   for (bool bar : {false, true}) {
     auto dev = std::make_unique<IwxDevice>([](const std::string &) {});

@@ -95,7 +95,7 @@ struct TxActivity {
   bool submitted(uint64_t now, unsigned &bulk_wait_count, bool be201_tx) {
     const bool refresh = !be201_tx || bulk_wait_count >= kTxReenterFrames;
     if (refresh) peer_burst_us = last_peer_us = now;
-    --bulk_wait_count;
+    if (bulk_wait_count) --bulk_wait_count;
     return refresh;
   }
 };
@@ -228,13 +228,15 @@ public:
   unsigned inflight() const { return count; }
 
   void release(awdl::UnicastRetry &tx) {
+    if (tx.slot < 0 || tx.slot >= 256) return;
+    if (occupied[tx.slot] && count) --count;
     occupied[tx.slot] = false;
     tx.slot = -1;
-    --count;
   }
 
   template<class Queue>
   bool submit(Queue &uq, int slot, awdl::UnicastRetry *owner, uint64_t &missing_status, uint64_t &gave_up) {
+    if (slot < 0 || slot >= 256) return false;
     // SSN reclamation can recycle a slot before the missing-status timeout.
     const bool reused = occupied[slot];
     if (reused) {
@@ -255,6 +257,14 @@ public:
     return reused;
   }
 };
+
+template<class Queue>
+size_t expire_passive_mcast(Queue &queue, uint64_t now, uint64_t hold_us) {
+  const size_t before = queue.size();
+  while (!queue.empty() && now >= queue.front().queued_us && now - queue.front().queued_us >= hold_us)
+    queue.pop_front();
+  return before - queue.size();
+}
 
 template<class Queue>
 size_t retire_finished(Queue &uq) {
@@ -398,6 +408,13 @@ bool mgmt_capacity(const Queue &uq, bool critical, size_t needed, Replaced repla
 template<class Queue>
 bool mgmt_room(const Queue &uq) {
   return mgmt_capacity(uq, false, 1, [](const auto &) { return false; });
+}
+
+template<class Queue>
+bool rx_ba_response_room(const Queue &uq, const uint8_t *peer, uint8_t tid, bool critical = false) {
+  return mgmt_capacity(uq, critical, 1, [&](const auto &f) {
+    return f.tx.slot < 0 && matches_rx_ba(f, peer, tid);
+  });
 }
 
 template<class Queue>
@@ -1061,9 +1078,7 @@ void cancel_non_critical_rx_ba(Queue &uq, const uint8_t peer[6], uint8_t tid) {
 template<class Queue>
 bool queue_rx_ba(Queue &uq, const uint8_t *frame, size_t len, uint8_t tid, bool critical = false) {
   // Count replaceable entries before modifying the queue.
-  if (!mgmt_capacity(uq, critical, 1, [&](const auto &f) {
-        return f.tx.slot < 0 && matches_rx_ba(f, frame + 4, tid);
-      })) {
+  if (!rx_ba_response_room(uq, frame + 4, tid, critical)) {
     // Even a decline may follow removal of the old BAID. Never retry its
     // acceptance, but preserve any critical recipient DELBA.
     cancel_non_critical_rx_ba(uq, frame + 4, tid);
