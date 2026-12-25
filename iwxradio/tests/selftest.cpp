@@ -40,6 +40,7 @@ static int failures = 0;
 struct IwxRxTest {
   static void send_release(IwxDevice &dev, bool bar, uint16_t nssn);
   static void awdl_replacement(const std::vector<uint8_t> &mpdu);
+  static void close_reorder(const std::vector<uint8_t> &mpdu);
   static void releases(const std::vector<uint8_t> &mpdu);
   static void batch(const std::vector<uint8_t> &mpdu);
 };
@@ -2365,6 +2366,7 @@ int main(int argc, char **argv) {
     };
     auto f100 = make_qos(100), f101 = make_qos(101), f102 = make_qos(102), f104 = make_qos(104), f105 = make_qos(105);
     IwxRxTest::awdl_replacement(f100);
+    IwxRxTest::close_reorder(f100);
     IwxRxTest::releases(f100);
     IwxRxTest::batch(f100);
     // Both STA REMOVE paths can poll a last MPDU before the BAID is recycled.
@@ -2832,6 +2834,43 @@ void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
   }
 }
 
+void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
+  auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
+  std::vector<uint16_t> delivered;
+  dev->set_rx_handler([&](const RxFrame &f) {
+    delivered.push_back(f.len >= 24 ? (f.data[22] | (f.data[23] << 8)) >> 4 : 0xffff);
+  });
+  const auto receive = [&](uint16_t sn, uint16_t nssn) {
+    auto frame = mpdu;
+    frame[22] = static_cast<uint8_t>(sn << 4);
+    frame[23] = static_cast<uint8_t>(sn >> 4);
+    const auto bytes = legacy_mpdu(frame, (3u << 24) | (uint32_t(sn) << 12) | nssn);
+    dev->handle_mpdu(bytes.data(), bytes.size(), false);
+  };
+
+  dev->open_rx_reorder(3, 99, 64);
+  receive(100, 99);
+  CHECK(delivered.empty() && dev->_deferred_rx.empty(), "SN 100 waits in reorder for SN 99");
+  dev->_cmd_depth = 1;
+  receive(101, 99);
+  receive(100, 99);
+  dev->close_rx_reorder(3);
+  CHECK(delivered.empty(), "REMOVE cannot deliver RX inside the command wait");
+  dev->_cmd_depth = 0;
+  dev->deliver_deferred();
+  CHECK(delivered == std::vector<uint16_t>({100, 101}) && dev->_deferred_rx.empty(),
+        "close merges buffered and deferred MPDUs in order and drops duplicate SN 100");
+
+  dev->open_rx_reorder(3, 99, 64);
+  receive(99, 100);
+  receive(100, 101);
+  receive(101, 102);
+  uint16_t head = 0, window = 0;
+  CHECK(delivered == std::vector<uint16_t>({100, 101, 99, 100, 101}) &&
+        dev->_reorder.session_state(3, head, window) && head == 102,
+        "reused BAID accepts the same sequence numbers independently");
+}
+
 void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
   for (bool bar : {false, true}) {
     for (bool release_first : {false, true}) {
@@ -2888,8 +2927,12 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
       CHECK(!dev->sta_remove_rx_ba(0) && dev->_sta_ba_tids == 1 && dev->_sta_baid[0] == old,
             "failed REMOVE leaves the original TID open");
       dev->sta_commit_rx_ba(0, 3, 99, 64, dev->_sta_ba_tids & 1, dev->_sta_baid[0]);
-      CHECK(dev->_deferred_rx.size() == 2 && !dev->_deferred_rx.front().raw &&
-            dev->_deferred_rx.back().cancelled && (old == 3 || !ro.session_state(old, head, window)),
+      // Reusing the old BAID inserts the reordered output before the cancelled
+      // MPDU. A different BAID leaves the MPDU in place for plain delivery.
+      const auto &pending = dev->_deferred_rx;
+      CHECK(pending.size() == (old == 3 ? 3u : 2u) && !pending.front().raw &&
+            !pending.front().cancelled && pending.back().cancelled && !pending.back().release &&
+            (old == 3 ? pending[1].cancelled && !pending[1].raw : !ro.session_state(old, head, window)),
             "ADD retires the previous session and invalidates queued RX for its allocated BAID");
       dev->_cmd_depth = 0;
       dev->deliver_deferred();

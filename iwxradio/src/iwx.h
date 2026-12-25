@@ -517,6 +517,7 @@ private:
     uint16_t release_nssn = 0;
   };
   std::deque<DeferredRx> _deferred_rx;
+  std::vector<DeferredRx> *_flush_sink = nullptr;
   bool _delivering_deferred = false;
   unsigned _cmd_depth = 0;
   unsigned _rx_batch_depth = 0;
