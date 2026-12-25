@@ -2181,7 +2181,8 @@ void IwxDevice::open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window, ui
 }
 
 bool IwxDevice::close_rx_reorder(uint32_t baid, uint16_t *final_ssn, uint16_t *final_window,
-                                 uint64_t max_seq) {
+                                 uint64_t replay_max_seq, uint64_t insert_max_seq) {
+  insert_max_seq = (std::min)(insert_max_seq, replay_max_seq);
   // Replay REMOVE-time RX through the old window before flushing its holes.
   // Capture all output so callbacks cannot mutate the queue during the scan.
   std::vector<DeferredRx> flushed;
@@ -2195,11 +2196,9 @@ bool IwxDevice::close_rx_reorder(uint32_t baid, uint16_t *final_ssn, uint16_t *f
     _flush_sink = &flushed;
     for (size_t i = 0; i < _deferred_rx.size(); ++i) {
       auto &d = _deferred_rx[i];
-      if (d.seq > max_seq) {
-        // Buffered old frames precede post-ADD RX even without any REMOVE-time RX.
-        if (insert_pos == _deferred_rx.size()) insert_pos = i;
-        continue;
-      }
+      // Flush before new-session RX even if late old-BAID frames can still be replayed.
+      if (d.seq > insert_max_seq && insert_pos == _deferred_rx.size()) insert_pos = i;
+      if (d.seq > replay_max_seq) continue;
       if (d.cancelled) continue;
       if (d.release && d.release_baid == baid) {
         insert_pos = std::min(insert_pos, i);

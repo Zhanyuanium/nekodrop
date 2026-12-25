@@ -457,8 +457,10 @@ private:
   void open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window,
                        uint64_t timeout_us = RxReorder::kStaTimeoutUs, bool restored = false,
                        uint64_t retire_max_seq = UINT64_MAX);
-  bool close_rx_reorder(uint32_t baid, uint16_t *final_ssn = nullptr, uint16_t *final_window = nullptr,
-                        uint64_t max_seq = UINT64_MAX);
+  bool close_rx_reorder(uint32_t baid, uint16_t *final_ssn = nullptr,
+                        uint16_t *final_window = nullptr,
+                        uint64_t replay_max_seq = UINT64_MAX,
+                        uint64_t insert_max_seq = UINT64_MAX);
   void retire_deferred_rx_baid(uint32_t baid, uint64_t max_seq = UINT64_MAX);
   int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
   int bz_session_protect(unsigned link_id, unsigned mac_id, uint32_t duration_tu);
