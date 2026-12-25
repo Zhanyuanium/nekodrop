@@ -152,6 +152,7 @@ public:
   uint32_t ba_epoch() const { return _ba_epoch; }
   using AggStats = RadioAggStats;
   const AggStats &agg_stats() const { return _agg_stats; }
+  bool any_rx_ba_open() const { return _ba_tids != 0; }
   bool rx_ba_open(unsigned tid) const { return tid < 8 && (_ba_tids >> tid) & 1; }
   /* Promiscuous receive on the listener on/off (off while a BA session is open). */
   bool set_promiscuous(bool on);
@@ -165,6 +166,7 @@ public:
   /* Prioritizes the Wi-Fi station on legacy and BE201 TX aggregation paths while
    * AWDL is idle on another channel, and hands priority back to the listener
    * during active AWDL unicast transfers. */
+  void set_sta_visiting(bool visiting);
   void set_awdl_transfer_active(bool active);
   /* Asks the firmware for a regulatory domain ("CN", "US"...). True if taken. */
   bool set_country(const std::string &alpha2);
@@ -626,6 +628,7 @@ private:
   uint32_t _sta_tx_last_rate = 0;
   bool _promisc = true;
   bool _same_chan_probe = false;
+  bool _sta_visiting = false;
   bool _awdl_transfer_active = false;
   bool _ll_sta_on = false, _ll_awdl_on = false, _ll_unsupported = false;
   bool _ba_station = false;

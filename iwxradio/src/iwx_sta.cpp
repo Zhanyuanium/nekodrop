@@ -110,7 +110,7 @@ void IwxDevice::update_dynamic_quota_priority(bool clear) {
   bool want_sta = false, want_awdl = false;
   if (!clear && _be201_txagg) {
     const auto target = be201::low_latency_target(_be201_txagg, _sta_assoc, _sta_mac_added,
-        _sta_shared_binding, _mac_added, _awdl_transfer_active, _sta_paused);
+        _sta_shared_binding, _mac_added, _awdl_transfer_active, _sta_paused, _sta_visiting);
     want_sta = target == be201::Priority::Station;
     want_awdl = target == be201::Priority::Awdl;
   } else if (!clear) {
@@ -159,6 +159,13 @@ void IwxDevice::update_dynamic_quota_priority(bool clear) {
       _log("station: low-latency quota handed to AWDL transfer");
     }
   }
+}
+
+void IwxDevice::set_sta_visiting(bool visiting) {
+  if (!_be201_txagg || visiting == _sta_visiting || _fw_error || !nic_lock()) return;
+  _sta_visiting = visiting;
+  update_dynamic_quota_priority();
+  nic_unlock();
 }
 
 void IwxDevice::set_awdl_transfer_active(bool active) {
@@ -1306,6 +1313,7 @@ void IwxDevice::sta_leave() {
     }
     _sta_phy_added = _sta_mac_added = _sta_binding_added = _sta_link_added = _sta_link_active = false;
     _sta_sta_added = _sta_queue_enabled = _sta_agg_queue_enabled = _sta_agg_active = _sta_assoc = _sta_tlc = _sta_session_prot = _sta_mfp = false;
+    _sta_visiting = false;
     _sta_paused = false;
     _sta_ba_tids = _sta_gtk_mask = _sta_igtk_id = 0;
     _sta_ptk_flags = 0;

@@ -7,6 +7,7 @@
  * both with KDF-SHA256. SAE is 12.4 (hostap's sae.c), OWE RFC 8110.
  */
 #include "wifi_sta.h"
+#include "sta_input.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -1109,7 +1110,10 @@ void WifiStation::deliver(const uint8_t *da, const uint8_t *sa, const uint8_t *b
   if (_tap.write_eth(tap_da, sa, ethertype, body, len)) {
     _rx_packets++;
     _rx_bytes += 14 + len;
-    if (!(da[0] & 1)) _rx_unicast_bytes += 14 + len;
+    if (!(da[0] & 1)) {
+      _rx_unicast_bytes += 14 + len;
+      if (sta_input::small_ip_data(da, ethertype, body, len)) ++_rx_small_data_frames;
+    }
   } else if (_rx.tap_failed++ < 5) {
     _log("station: writing to the TAP adapter failed");
   }

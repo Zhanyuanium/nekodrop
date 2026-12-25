@@ -579,7 +579,8 @@ int main(int argc, char **argv) {
      * on the BE211 decides how much of the air AWDL may take. */
     sta_yield::ApWatch ap_watch;
     uint64_t input_frames = 0;
-    sta_yield::ApWatch input_watch(iwx_input::kFrames, sta_yield::kClickWindowUS, sta_yield::kClickHoldUS);
+    sta_yield::ApWatch input_watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
+    sta_yield::ApWatch rx_input_watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
     sta_yield::ApWatch click_watch(sta_yield::kClickBytes, sta_yield::kClickWindowUS, sta_yield::kClickHoldUS);
     bool ap_busy_logged = false;
     bool yield_announced = false;
@@ -604,7 +605,7 @@ int main(int argc, char **argv) {
     awdl::BaRxOwner ba_owner;
     uint64_t ba_kept_out = 0;
     /* Multi-peer transfer isolation: lock active_awdl_peer only after a
-     * sustained burst (>= 8 payload frames >= 300 B within 500 ms) from one
+     * sustained burst (BE201 TX needs 48 frames >= 1000 B in 1 s) from one
      * peer, preferring an actively sending TX aggregate peer, and never switch
      * away while the current peer was active within 1.8 s. */
     bool be201_tx = false;
@@ -622,7 +623,8 @@ int main(int argc, char **argv) {
         active_awdl_peer_us = t_now;
         return;
       }
-      if (!burst_window_us || t_now < burst_window_us || t_now - burst_window_us >= 500000ull ||
+      const uint64_t window_us = be201_tx ? sta_yield::kBusyWindowUS : 500000ull;
+      if (!burst_window_us || t_now < burst_window_us || t_now - burst_window_us >= window_us ||
           std::memcmp(burst_peer, peer, 6) != 0) {
         std::memcpy(burst_peer, peer, 6);
         burst_window_us = t_now;
@@ -630,7 +632,7 @@ int main(int argc, char **argv) {
       } else {
         ++burst_frames;
       }
-      if (burst_frames >= 8) {
+      if (burst_frames >= be201::bulk_burst_threshold(be201_tx)) {
         const bool old_active = be201::peer_live(active_awdl_peer_us, t_now);
         if (!old_active) {
           std::memcpy(active_awdl_peer, peer, 6);
@@ -758,14 +760,16 @@ int main(int argc, char **argv) {
      * off the AWDL channel during a transfer (Concurrent mode drops to KB/s). */
     const bool pm_yield = late_card || ma;
     const bool yield_capable = ax203 || pm_yield;
-    bool vht_1ss = false, wh = false, be201_interactive = false, be200_shared = false;
+    bool vht_1ss = false, wh = false, be201_card = false, be200_shared = false;
     if constexpr (std::is_same_v<Dev, IwxDevice>) {
       vht_1ss = dev.vht_single_stream();
-      be201_interactive = dev.card().be201_interactive_yield && !opt.sta_yield_hold;
+      be201_card = dev.card().be201_interactive_yield;
       wh = dev.card().wh; /* BE211 retry and PM yield policy is independent of NSS. */
       /* BE200 beside a Wi-Fi station only: On-Demand has nothing to share. */
       be200_shared = dev.card().be200_shared_tx && sta && opt.sta_yield && !opt.sta_yield_hold;
     }
+    const bool be201_interactive = be201_card && !opt.sta_yield_hold;
+    if (be201_card) yield.busy_frames = be201::kYieldStartFrames;
     /* Ma keeps Block Ack: declined, the iPhone sent no data frame at all
      * (hardware, 7E40, 2026-12-01). */
     bool decline_ba = opt.no_block_ack || (bz_card && !ma && !opt.bz_block_ack);
@@ -992,10 +996,10 @@ int main(int argc, char **argv) {
         if (++rx_to_us == 1) milestone("frame addressed to us", "");
         if ((f.data[0] & 0x0c) == 0x08) {
           rx_data_to_us++;
-          awdl_unicast_data++;
+          awdl_unicast_data += be201::yield_count(be201_card, pm_yield, yield.paused, false, f.len);
           const uint64_t t_rx = now_us();
           plan.last_data_us = t_rx;
-          if (f.len >= 300) note_bulk_peer(f.data + 10, t_rx);
+          if (be201::counts_for_bulk(be201_tx, f.len)) note_bulk_peer(f.data + 10, t_rx);
           if ((!bz_card || be201_tx) && f.len >= 16) {
             if constexpr (std::is_same_v<Dev, IwxDevice>) {
               dev.note_rx_data_from(f.data + 10, t_rx);
@@ -1540,11 +1544,8 @@ int main(int argc, char **argv) {
           TxRate rate;
           const bool unicast = !(frame[4] & 1);
           const bool data = (frame[0] & 0x0c) == 0x08;
-          /* Weight outgoing Windows->iPhone unicast data frames 4x on FM radios
-           * so a 2-frame /Discover or /Ask handshake triggers yield immediately
-           * even under heavy Wi-Fi traffic, while incoming /Ask does not
-           * prematurely burn the 4.5 s burst before the user clicks Accept. */
-          if (data && unicast) awdl_unicast_data += pm_yield ? 4 : 1;
+          if (data && unicast)
+            awdl_unicast_data += be201::yield_count(be201_card, pm_yield, yield.paused, true, len);
           if (opt.coex_plan) {
             const uint64_t t = now_us();
             if (data && unicast) {
@@ -1606,13 +1607,13 @@ int main(int argc, char **argv) {
               if (agg.wait.size() >= kQueueLimit) agg.dropped++;
               else {
                 agg.wait.emplace_back(frame, frame + len);
-                if (data && len >= 300) note_bulk_peer(frame + 4, now_us());
+                if (data && be201::counts_for_bulk(be201_tx, len)) note_bulk_peer(frame + 4, now_us());
               }
             } else if (uq.size() >= kQueueLimit) uq_dropped++;
             else {
               const uint64_t t_q = now_us();
               uq.push_back({std::vector<uint8_t>(frame, frame + len), rate, data, {}, t_q});
-              if (data && len >= 300) note_bulk_peer(frame + 4, t_q);
+              if (data && be201::counts_for_bulk(be201_tx, len)) note_bulk_peer(frame + 4, t_q);
             }
           } else if (bz_card) {
             /* Bz: a broadcast is heard by whoever is listening, right after a
@@ -2077,7 +2078,7 @@ int main(int argc, char **argv) {
            * session. They wait here, as `uq` does for single frames (#744). */
           const bool visit_hold = be200_shared && yield.visiting(t);
           while (agg.step == Agg::Agreed && !agg.wait.empty() && !agg.pause.paused && !draining && !visit_hold &&
-                 dev.agg_queued() < agg_cap) {
+                 !(be201_card && pm_yield && yield.visiting(t)) && dev.agg_queued() < agg_cap) {
             if (!awdl::build_qos_data(agg.wait.front().data(), agg.wait.front().size(), 0, dev.agg_seq(), qos)) {
               uq.push_back({std::move(agg.wait.front()), TxRate{}, true});
               agg.wait.pop_front();
@@ -2188,7 +2189,7 @@ int main(int argc, char **argv) {
       }
       if constexpr (caps.supports_station) if (opt.sta_yield && sta && yield_capable) {
         const uint64_t t = now_us();
-        if (t - yield_tick_us >= 100000) {
+        if (t - yield_tick_us >= (be201_card ? be201::kYieldTickUS : 100000ull)) {
           yield_tick_us = t;
           /* The station failed, rejoined or could not pause meanwhile. */
           if (yield.paused && !sta->yielded()) yield.resumed(t);
@@ -2209,24 +2210,32 @@ int main(int argc, char **argv) {
            * the air in 200 ms windows, and after kApHoldUS of quiet the
            * transfer goes back to its 4.5 s bursts. */
           bool ap_busy = false, interactive = false;
-          // #695: sustained small outbound packets (e.g. remote input)
-          // must not sit in the FM queue for the entire 4.5 s pause.
-          // Do not let background multicast RX shorten BE201 bursts.
           // BE200 shares the air this way only while we send (#744): receiving
           // keeps the 4.5 s bursts it was measured with (#439).
           const bool ap_share = wh || be200_shared;
+          // #695: one-way remote input can elicit only pure ACKs. Count
+          // unicast RX separately so multicast cannot shorten BE201 bursts.
           if (ap_share || be201_interactive) {
-            const bool down = ap_share && ap_watch.tick(t, sta->rx_bytes());
-            interactive = ap_share ? click_watch.tick(t, sta->tx_offered_bytes())
-                                   : input_watch.tick(t, input_frames);
+            const bool down = ap_share ? ap_watch.tick(t, sta->rx_bytes())
+                                       : ap_watch.tick(t, sta->rx_unicast_bytes());
+            if (ap_share) {
+              interactive = click_watch.tick(t, sta->tx_offered_bytes());
+            } else {
+              const bool tx_in = input_watch.tick(t, input_frames);
+              const bool rx_in = rx_input_watch.tick(t, sta->rx_small_data_frames());
+              interactive = tx_in || rx_in;
+            }
             if (be200_shared && !agg.bulk.bulk) interactive = false;
             ap_busy = (down && (!be200_shared || agg.bulk.bulk)) || interactive;
             if (ap_busy != ap_busy_logged) {
               ap_busy_logged = ap_busy;
               if (!ap_busy)
                 log_line("station: the access point is quiet; back to 4.5 s AWDL bursts");
+              else if (be201_tx)
+                log_line("station: BE201 Wi-Fi active; firmware dynamic airtime sharing after BA warmup");
               else if (be201_interactive)
-                log_line("station: Windows is sending; BE201 1500 ms AWDL bursts / 100 ms Wi-Fi visits");
+                log_line(down ? "station: BE201 downlink active; 600 ms AWDL bursts / 100 ms Wi-Fi visits"
+                              : "station: Windows is sending; short AWDL bursts (BE201 600 ms / 100 ms Wi-Fi visits)");
               else
                 log_line(interactive ? "station: Windows is sending; short AWDL bursts after BA warmup"
                                      : "station: the access point is in use; a third of the air in 200 ms windows");
@@ -2234,8 +2243,17 @@ int main(int argc, char **argv) {
           }
           /* A peer that just opened its Block Ack session is climbing its rate
            * and A-MPDU depth; leave it a long window to do it in. */
+          // Bz tracks multiple peers. Repeated ADDBA requests must not
+          // restart warmup while the current RX sessions are still open.
+          if constexpr (std::is_same_v<Dev, IwxDevice>) {
+            if (be201_tx) {
+              if (!dev.any_rx_ba_open()) rx_ba_open_us = 0;
+              else if (!rx_ba_open_us) rx_ba_open_us = t;
+            }
+          }
           const bool ba_grace = rx_ba_open_us != 0 && t - rx_ba_open_us < sta_yield::kBaGraceUS;
-          const uint64_t busy_pause = be201_interactive ? be201::kInputBurstUS
+          const bool defer = be201::defer_yield_for_interactive(be201_tx, ap_busy, ba_grace);
+          const uint64_t busy_pause = be201_interactive ? (be201_tx ? sta_yield::kBaGraceUS : be201::kInputBurstUS)
               : nd_ap_pause(ba_grace, interactive, sta_yield::kBaGraceUS, sta_yield::kApBusyPauseUS);
           yield.idle_us = hold_for_ba ? 8000000ull : yield_idle_base;
           yield.max_pause_us = hold_for_ba ? 15000000ull
@@ -2251,18 +2269,23 @@ int main(int argc, char **argv) {
           } else if (!hold_for_ba) {
             yield_ba_hold_logged = false;
           }
-          sta_yield::Action a = yield.tick(t, awdl_unicast_data, eligible);
+          sta_yield::Action a = yield.tick(t, awdl_unicast_data, eligible && !defer);
+          if constexpr (std::is_same_v<Dev, IwxDevice>) {
+            if (be201_tx) dev.set_sta_visiting(ap_busy && yield.visiting(t));
+          }
           if (a == sta_yield::Action::Pause && !sta->set_yield(true)) {
             yield.refused(t);
             a = sta_yield::Action::None;
           } else if (a == sta_yield::Action::Resume) {
             sta->set_yield(false);
           }
-          if (a != sta_yield::Action::None)
+          if (a != sta_yield::Action::None) {
+            const char *reason = defer && eligible ? "firmware dynamic airtime sharing" : sta_yield::why_name(yield.why);
             log_line(std::string("station: ") + (yield.paused ? "paused" : "back on channel " + std::to_string(sp.channel)) +
-                     " (" + sta_yield::why_name(yield.why) + "); " + std::to_string(yield.pauses) + " pauses, " +
+                     " (" + reason + "); " + std::to_string(yield.pauses) + " pauses, " +
                      std::to_string(yield.paused_us / 1000000) + " s paused, " +
                      std::to_string(sta->yield_dropped()) + " frames from Windows dropped");
+          }
           const bool on = yield.paused && sta->yielded();
           if (on != yield_announced) {
             yield_announced = on;
