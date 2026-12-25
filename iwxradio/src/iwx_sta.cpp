@@ -1018,7 +1018,9 @@ void IwxDevice::sta_commit_rx_ba(unsigned tid, unsigned baid, uint16_t ssn, uint
                                  bool had_old, uint8_t old_baid) {
   // Only a successful ADD supersedes a session whose REMOVE failed.
   const uint64_t add_seq = _last_cmd_rx_seq;
-  if (had_old) close_rx_reorder(old_baid, nullptr, nullptr, old_baid == baid ? add_seq : UINT64_MAX);
+  if (had_old)
+    close_rx_reorder(old_baid, nullptr, nullptr,
+                     old_baid == baid ? add_seq : UINT64_MAX, add_seq);
   open_rx_reorder(baid, ssn, window, RxReorder::kStaTimeoutUs, false, add_seq);
   _sta_ba_tids |= static_cast<uint8_t>(1u << tid);
   _sta_baid[tid] = static_cast<uint8_t>(baid);
