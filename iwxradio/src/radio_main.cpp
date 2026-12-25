@@ -582,6 +582,7 @@ int main(int argc, char **argv) {
     uint64_t input_frames = 0;
     sta_yield::ApWatch input_watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
     sta_yield::ApWatch rx_input_watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
+    be201::TxInputFilter tx_input_filter;
     be201::RxBacklogFilter rx_backlog;
     sta_yield::ApWatch click_watch(sta_yield::kClickBytes, sta_yield::kClickWindowUS, sta_yield::kClickHoldUS);
     bool ap_busy_logged = false;
@@ -619,16 +620,17 @@ int main(int argc, char **argv) {
       bool on = false;
       uint8_t dest[6] = {}, peer[6] = {}, sched_peer[6] = {};
       bool have_dest = false, have_sched_peer = false;
+      bool switch_pending = false;
       uint32_t dest_frames = 0, epoch = 0;
       awdl::BaTxBulk bulk;
       uint8_t token = 0x5a;
       unsigned asks = 0, resume_failures = 0, stalls = 0, wh_stalls = 0;
       uint16_t peer_window = awdl::kBaWindowMax;
-      uint64_t ask_started_us = 0, last_ask_us = 0, rest_until_us = 0, last_peer_us = 0, last_agg_us = 0,
-               last_bulk_us = 0, confirmed_bulk_us = 0, retry_us = 0, agreed_us = 0;
-      bool answered = false, refused = false, delba = false, direct = false;
+      uint64_t ask_started_us = 0, last_ask_us = 0, rest_until_us = 0, last_agg_us = 0,
+               confirmed_bulk_us = 0, retry_us = 0, agreed_us = 0;
+      bool addba_submitted = false, answered = false, refused = false, delba = false, direct = false;
       unsigned bulk_wait_count = 0;
-      std::deque<std::vector<uint8_t>> wait; /* frames for the peer, in order, for the aggregate queue */
+      std::deque<be201::WaitFrame> wait; /* frames for the peer, in order, for the aggregate queue */
       awdl_sched::PeerSchedule sched{};
       awdl_sched::PeerPauseState pause{};
       awdl_sched::PeerBulkState peer_bulk{};
@@ -638,11 +640,11 @@ int main(int argc, char **argv) {
                gate_holds = 0, sync_frames = 0, dropped = 0;
       uint64_t agree_frames = 0, agree_notifs = 0, agree_singles = 0;
       /* A send on a kept session (keep_ba_session): its counters at the start. */
-      bool kept_check = false;
-      uint64_t kept_frames = 0, kept_acked = 0;
+      be201::KeptSend kept;
+      be201::TxActivity activity;
     } agg;
     be201::TxDemand demand;
-    uint64_t burst_us = 0, stopped_us = 0;
+    uint64_t stopped_us = 0;
     bool retry_vht = false;
     be201::CompletionWatch progress;
     agg.sched.reset();
@@ -1114,6 +1116,9 @@ int main(int argc, char **argv) {
       awdl::UnicastRetry tx{};
       uint64_t queued_us = 0; /* Bz: when it entered the queue (peer gating) */
       bool ends_ba = false;
+      bool internal_mgmt = false;
+      bool critical_delba = false; // Recipient only. ends_ba gates originator traffic.
+      bool tx_addba = false;
       int rx_ba_tid = -1; // ADDBA response or recipient DELBA
       bool superseded = false;
     };
@@ -1138,8 +1143,7 @@ int main(int argc, char **argv) {
                " takes: using " + std::to_string(txc.window));
     const unsigned kTxWindow = txc.window;
     const bool batch_kick = txc.batch_kick;
-    constexpr size_t kQueueLimit = 4096; /* large uploads must not overflow at 1024 */
-    unsigned inflight = 0;
+    be201::SlotOwnership slots;
     uint64_t resent = 0, gave_up = 0, uq_dropped = 0, missing_status = 0;
     const bool wide80 = opt.channel > 14 && opt.width >= 80;
     /* Start one-stream links at VHT MCS 4 on 80 MHz. */
@@ -1178,14 +1182,15 @@ int main(int argc, char **argv) {
       const uint8_t *xfer_peer = active_xfer_peer(t_now);
       return xfer_peer && std::memcmp(f.frame.data() + 4, xfer_peer, 6) != 0;
     };
+    be201::TxAdmissionBatch admission;
     dev.set_tx_status_handler([&](unsigned slot, bool acked) {
       /* Find the frame this slot belongs to. With a window several frames are
        * outstanding; only their own status may retire or retry them. */
       for (auto &f : uq) {
         auto &tx = f.tx;
         if (tx.slot < 0 || slot != static_cast<unsigned>(tx.slot)) continue;
-        if (inflight) --inflight;
-        tx.slot = -1;
+        if (!f.internal_mgmt) admission = {};
+        slots.release(tx);
         if (f.superseded) {
           tx.abandon = true;
           return;
@@ -1194,7 +1199,7 @@ int main(int argc, char **argv) {
         const bool bystander = is_bystander_data(f, now);
         if (f.data && tx.attempts == 1 && !bystander) ladder.note_with_limit(acked, wide80 ? 7u : 4u, up_div);
         if (acked) {
-          tx.acked = true; /* the pump pops completed frames from the front */
+          tx.acked = true;
           return;
         }
         if (tx.expired(now) || (bystander && tx.attempts >= 2)) {
@@ -1209,40 +1214,16 @@ int main(int argc, char **argv) {
         return;
       }
     });
-    const auto pump = [&] {
-      const uint64_t now = now_us();
-      /* Retire completed/abandoned frames strictly from the front so the peer
-       * sees sequence numbers in order. */
+    const auto fill_window = [&](uint64_t now) {
       bool removed = false;
-      while (!uq.empty() && uq.front().tx.finished()) {
-        uq.pop_front();
-        removed = true;
-      }
-      /* A missing completion outlives the resend window. Retire the frame
-       * and release the host window; recycling it can block new TCP ACKs. */
-      for (auto &f : uq) {
-        auto &tx = f.tx;
-        if (f.ends_ba && !tx.finished() && be201::unsent_delba_expired(now, f.queued_us, tx.attempts)) {
-          tx.abandon = true;
-          gave_up++;
-          removed = true;
-        } else if (tx.status_missing(now)) {
-          if (inflight) --inflight;
-          tx.slot = -1;
-          tx.abandon = true;
-          missing_status++;
-          gave_up++;
-          removed = true;
-        }
-      }
       /* Upstream's send gate (A-MPDU sending only, once an aggregation session
        * is agreed): data frames for the schedule peer wait while its schedule
        * has it away or dozing, for at most the away run. Never gate while idle
        * or while asking for Block Ack (otherwise ADDBA requests and single-frame
        * traffic stall behind gate holds, #4), and never gate management frames. */
       bool gate_closed = false;
-      const bool agg_tx_active = be201::agg_tx_flow_active(
-          be201_tx, agg.bulk.bulk, !agg.wait.empty() || agg_queued() > 0, agg.bulk_wait_count, agg.last_bulk_us, now);
+      const bool agg_tx_active = !be201_tx ||
+          be201::agg_tx_flow_active(agg.bulk_wait_count, agg.activity.peer_burst_us, now);
       if (agg.on && agg.step == Agg::Agreed && agg_tx_active && agg.have_sched_peer && agg.sched.known() &&
           agg.sched.fresh(now)) {
         const bool dozing = agg.sched.presentEntries() <= awdl_sched::kPeerDozeMaxEntries &&
@@ -1270,16 +1251,13 @@ int main(int argc, char **argv) {
       /* Fill the window, skipping frames that are still waiting on a status
        * or on their retry backoff. */
       bool sent = false;
+      const bool mute_data = pm_yield && yield.visiting(now) &&
+          (!be201_card || be201::mute_awdl_during_visit(be201_tx, ap_busy_logged));
+      const be201::PendingOriginatorDelbas delbas(uq);
+      be201::PeerBlockSet blocked;
       for (auto &f : uq) {
         auto &tx = f.tx;
-        if (!tx.ready(now)) continue;
-        if (bz_card && f.data && f.frame.size() >= 10 && !(f.frame[4] & 1)) {
-          /* Wait for the peer's listening window, but never forever. */
-          if (!f.queued_us) f.queued_us = now;
-          const uint64_t age = peer_age(f.frame.data() + 4, now);
-          if (age != UINT64_MAX && age > kPeerWindowUS && now - f.queued_us < kPeerHoldUS)
-            continue;
-        }
+        if (tx.slot >= 0 || tx.finished()) continue;
         const bool bystander = is_bystander_data(f, now);
         if (tx.expired(now) || (bystander && tx.attempts >= 2)) {
           if (f.data && !opt.fixed_rate && !bystander) ladder.note_give_up();
@@ -1288,13 +1266,28 @@ int main(int argc, char **argv) {
           removed = true;
           continue;
         }
-        if (inflight >= kTxWindow) break;
-        if (pm_yield && yield.visiting(now) && f.data &&
-            (!be201_card || be201::mute_awdl_during_visit(be201_tx, ap_busy_logged)))
+        if (slots.inflight() >= kTxWindow) break;
+        if (be201::hold_for_visit_or_delba(mute_data, be201_tx, delbas, f)) {
+          if (!mute_data) blocked.block(f);
           continue;
-        if (gate_closed && f.data && f.frame.size() >= 10 &&
-            std::memcmp(f.frame.data() + 4, agg.sched_peer, 6) == 0)
+        }
+        if (be201_tx && blocked.blocked(f)) continue;
+        bool held = !tx.ready(now);
+        if (!held && bz_card && f.data && f.frame.size() >= 10 && !(f.frame[4] & 1)) {
+          /* Wait for the peer's listening window, but never forever. */
+          if (!f.queued_us) f.queued_us = now;
+          const uint64_t age = peer_age(f.frame.data() + 4, now);
+          held = age != UINT64_MAX && age > kPeerWindowUS && now - f.queued_us < kPeerHoldUS;
+        }
+        // Drain in order: hardware queue 4, same-peer singles, then agg.wait.
+        if (held ||
+            be201::uq_blocked_by_agg(be201_tx, agg.on, agg_queued(), agg.peer, f.data,
+                                     f.frame.data(), f.frame.size()) ||
+            (gate_closed && f.data && f.frame.size() >= 10 &&
+             std::memcmp(f.frame.data() + 4, agg.sched_peer, 6) == 0)) {
+          if (be201_tx) blocked.block(f);
           continue;
+        }
         if (!tx.attempts) {
           tx.first_us = now;
           if (f.data) {
@@ -1310,10 +1303,10 @@ int main(int argc, char **argv) {
         }
         const int slot = dev.transmit_slot(f.frame.data(), f.frame.size(), f.rate, !batch_kick);
         if (slot < 0) break; /* ring full: try again next tick */
-        tx.slot = slot;
+        if (slots.submit(uq, slot, &tx, missing_status, gave_up)) removed = true;
         tx.attempts++;
         tx.sent_us = now;
-        inflight++;
+        be201::note_tx_addba(agg, f, now, be201_tx);
         sent = true;
       }
       if constexpr (Dev::kCapabilities.supports_batched_kick) {
@@ -1324,22 +1317,32 @@ int main(int argc, char **argv) {
     const auto may_send = [&] {
       return radio::channel_allows_tx(dev.channel(), chan_flags(dev.channel()), beacon_heard, Dev::kCapabilities);
     };
+    const auto pump = [&] {
+      return be201::pump_unicast(uq, slots, now_us(), may_send(), missing_status, gave_up, fill_window);
+    };
     uint16_t mgmt_seq = 0;
     const auto clear_closed_ba_warmup = [&](const uint8_t *peer) {
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
         if (be201_tx && dev.rx_ba_session_gen(peer) == 0) rx_bulk.on_rx_ba_closed(peer);
       }
     };
-    const auto queue_recipient_delba = [&](const uint8_t *peer, uint8_t tid) {
-      clear_closed_ba_warmup(peer);
+    be201::RecipientDelbas recipient_delbas;
+    const auto try_recipient_delba = [&](const uint8_t *peer, uint8_t tid) {
       if (!may_send()) {
-        be201::cancel_rx_ba(uq, peer, tid);
-        return;
+        be201::cancel_non_critical_rx_ba(uq, peer, tid);
+        return false;
       }
       static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
       uint8_t delba[awdl::kDelbaLength];
-      awdl::build_delba(delba, peer, dev_address, kAwdlBssid, tid, /*initiator=*/false, ++mgmt_seq);
-      be201::queue_rx_ba(uq, delba, sizeof(delba), tid);
+      awdl::build_delba(delba, peer, dev_address, kAwdlBssid, tid, /*initiator=*/false,
+                        static_cast<uint16_t>(mgmt_seq + 1));
+      if (!be201::queue_rx_ba(uq, delba, sizeof(delba), tid, /*critical=*/true)) return false;
+      ++mgmt_seq;
+      return true;
+    };
+    const auto queue_recipient_delba = [&](const uint8_t *peer, uint8_t tid) {
+      clear_closed_ba_warmup(peer);
+      recipient_delbas.submit(uq, peer, tid, try_recipient_delba);
     };
     bool channel_open = radio::channel_active(dev.channel(), chan_flags(dev.channel()));
     /* One scan, 10 s after start, while the AWDL channel is passive and no
@@ -1459,6 +1462,42 @@ int main(int argc, char **argv) {
                  std::to_string(agg.sync_frames) + " sync frames");
       }
     };
+    const auto back_to_uq = [&] {
+      be201::requeue_agg_wait(uq, agg.wait, agg.bulk_wait_count, be201_tx ? agg.peer : nullptr);
+    };
+    const auto stop = [&](const char *why, bool drain_attempted = false) {
+      /* Snapshot the live asking/agreed state before returning to idle (#4). */
+      if (agg.step != Agg::Off) log_agg_snapshot();
+      if (!be201::end_tx_agreement(uq, agg, dev_address, mgmt_seq, now_us(), be201_tx)) ++uq_dropped;
+      if constexpr (caps.supports_aggregate) {
+        if (agg.step == Agg::Agreed) {
+          dev.agg_enable(false);
+          if (!drain_attempted) dev.agg_flush();
+        }
+        if (agg.pause.paused) dev.agg_pause(false);
+      }
+      agg.pause = awdl_sched::PeerPauseState{};
+      agg.gate_since_us = 0;
+      agg.gate_kind = 0;
+      back_to_uq();
+      if (be201_tx) {
+        stopped_us = now_us();
+        // Keep agg.peer until queue 4 drains or the device drops it.
+        agg.activity.peer_burst_us = 0;
+        agg.asks = agg.stalls = 0;
+        agg.retry_us = 0;
+        agg.kept = {};
+      }
+      be201::reset_tx_negotiation(agg);
+      agg.confirmed_bulk_us = 0;
+      log_line(std::string("aggregate: stopped (") + why + ")");
+    };
+    const auto submit_mcast = [&](const uint8_t *frame, size_t len, const TxRate &rate) {
+      // Multicast shares the data ring but never owns a unicast completion.
+      const int slot = dev.transmit_slot(frame, len, rate);
+      if (slot >= 0 && slots.submit(uq, slot, nullptr, missing_status, gave_up))
+        be201::retire_finished(uq);
+    };
     uint64_t idle_rounds = 0, last_report = GetTickCount64(), last_health = 0, last_rejoin = 0;
     uint64_t loop_rounds = 0, loop_us_max = 0, loop_us_sum = 0, loop_mark = now_us();
     std::deque<std::pair<uint64_t, uint64_t>> stall_hist; /* station packets in, out at each report */
@@ -1479,10 +1518,12 @@ int main(int argc, char **argv) {
       rx_ba_open_us = last_rx_ucast_us = 0;
       have_rx_ba_peer = false;
       ba_owner = awdl::BaRxOwner{};
+      recipient_delbas = {};
       ba_rx_events.clear();
       if (yield.paused) {
         if (sta) sta->set_yield(false);
         yield.resumed(t_reset);
+        tx_input_filter.on_resume(t_reset);
         rx_backlog.on_resume(t_reset);
         if (yield_announced) {
           yield_announced = false;
@@ -1514,11 +1555,11 @@ int main(int argc, char **argv) {
             agg.sched.assumeZero = true;
             demand = {};
             retry_vht = false;
-            burst_us = stopped_us = 0;
+            stopped_us = 0;
           }
           uq.clear();
           mcastq.clear();
-          inflight = 0;
+          slots = {};
           uq_dropped += dropped;
           reset_awdl_transfer_state();
           log_line("station: AWDL listener down: " + std::to_string(dropped) + " frames dropped");
@@ -1534,12 +1575,12 @@ int main(int argc, char **argv) {
     while (!stopping() && dev.healthy()) {
       bool busy = dev.poll() > 0;
       update_listener();
-      if (bz_card && !mcastq.empty()) {
+      if (bz_card && !mcastq.empty() && may_send()) {
         /* In the peer's listening window, or after holding it long enough. */
         const uint64_t t = now_us();
         if ((peer_any_us && t - peer_any_us <= kPeerWindowUS) ||
             t - mcastq.front().queued_us >= kPeerHoldUS) {
-          dev.transmit(mcastq.front().frame.data(), mcastq.front().frame.size(),
+          submit_mcast(mcastq.front().frame.data(), mcastq.front().frame.size(),
                        mcastq.front().rate);
           mcastq.pop_front();
           busy = true;
@@ -1547,6 +1588,7 @@ int main(int argc, char **argv) {
       }
       pipe.flush_send();
       if (sta) sta->begin_tx_batch();
+      admission = {};
       for (int n = 0; n < 128 && (inbox.pop(req) || (pipe.pop_shm_tx(req.payload) && (req.type = RADIO_LINK_TX, true))); n++) {
         busy = true;
         if (req.type == RADIO_LINK_TX) {
@@ -1558,8 +1600,8 @@ int main(int argc, char **argv) {
           if (!parse_radiotap(req.payload.data(), req.payload.size(), rt)) continue;
           const uint8_t *frame = req.payload.data() + rt.length;
           const size_t len = req.payload.size() - rt.length;
-          if (len < 10) continue;
-          if (be201::is_stale_tx_sa(mac_rotated, dev_address, frame, len)) {
+          if (!be201::valid_tx_frame(frame, len) ||
+              be201::is_stale_tx_sa(mac_rotated, dev_address, frame, len)) {
             uq_dropped++;
             continue;
           }
@@ -1607,14 +1649,17 @@ int main(int argc, char **argv) {
             tx_held_passive++; /* no initiating on a passive channel */
           } else if (unicast) {
             bool via_agg = false;
-            if (agg.on && frame[0] == 0x08 && len >= 24) {
+            if (agg.on && be201::can_aggregate_data(frame, len)) {
               const uint64_t t = now_us();
+              const bool to_peer = agg.step != Agg::Off && std::memcmp(frame + 4, agg.peer, 6) == 0;
+              const bool retained = to_peer && agg.step == Agg::Agreed;
+              bool reenter = false;
               if (be201_tx) {
-                if (!retry_vht && demand.note(frame + 4, len, t)) {
-                  std::memcpy(agg.dest, frame + 4, 6);
-                  agg.have_dest = true;
-                  burst_us = t;
-                }
+                const bool demand_hit = !retry_vht &&
+                    demand.note(frame + 4, len, t, retained ? be201::kTxReenterFrames : 24u);
+                agg.kept.note_demand(t, agg.activity, retained, demand_hit);
+                be201::record_demand(agg, frame + 4, t, demand_hit, to_peer, agg.step == Agg::Asking, len);
+                reenter = demand_hit && retained;
               } else if (!agg.have_dest || std::memcmp(frame + 4, agg.dest, 6) != 0) {
                 std::memcpy(agg.dest, frame + 4, 6);
                 agg.have_dest = true;
@@ -1622,33 +1667,32 @@ int main(int argc, char **argv) {
               }
               /* Payload-sized frames only, so incoming TCP ACK bursts do not start a bulk send. */
               if (!be201_tx && len >= 1200) agg.dest_frames++;
-              const bool to_peer = agg.step != Agg::Off && std::memcmp(frame + 4, agg.peer, 6) == 0;
-              if (to_peer && (!be201_tx || len >= 1200)) agg.last_peer_us = t;
-              /* One path, in order, for the peer while its aggregate queue
-               * holds or waits for frames (upstream's awdlCoexOrder). On BE201
-               * retained sessions, keep tiny RX TCP ACKs from latching via_agg
-               * forever once the TX bulk burst has drained. */
+              const bool legacy_bulk = !be201_tx && agg.bulk.bulk;
               via_agg = be201::route_via_agg(be201_tx, to_peer, agg.step == Agg::Agreed, agg_ready(),
-                                             agg.bulk.bulk, len, !agg.wait.empty() || agg_queued() > 0,
-                                             agg.last_bulk_us, agg.last_agg_us, t);
+                                             legacy_bulk, len, !agg.wait.empty() || agg_queued() > 0,
+                                             agg.activity.peer_burst_us, agg.last_agg_us, t,
+                                             agg.bulk_wait_count, reenter);
+              if (!be201_tx && to_peer) agg.activity.last_peer_us = t;
             }
-            if (via_agg) {
-              if (agg.wait.size() >= kQueueLimit) agg.dropped++;
-              else {
-                const uint64_t t_agg = now_us();
-                if (len >= 1200) {
-                  agg.last_bulk_us = t_agg;
-                  ++agg.bulk_wait_count;
-                }
-                agg.wait.emplace_back(frame, frame + len);
-                if (data) {
-                  if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) {
-                    if (active_peers.note(frame + 4, t_agg, be201_tx, true, w)) agg.confirmed_bulk_us = t_agg;
-                  }
+            if (!admission.try_admit(be201_tx, uq, agg.wait.size(), via_agg, be201::kQueueLimit)) {
+              if (via_agg) agg.dropped++;
+              else uq_dropped++;
+            } else if (via_agg) {
+              const uint64_t t_agg = now_us();
+              if (len >= 1200) {
+                if (!be201_tx) agg.activity.peer_burst_us = t_agg;
+                ++agg.bulk_wait_count;
+              }
+              uint32_t gen = 0;
+              if (be201_tx) gen = agg.kept.admit_wait_frame(dev.agg_queued());
+              agg.wait.push_back({{frame, frame + len}, t_agg, gen});
+              if (data) {
+                if (const unsigned w = be201::bulk_frame_weight(be201_tx, len)) {
+                  if (active_peers.note(frame + 4, t_agg, be201_tx, true, w)) agg.confirmed_bulk_us = t_agg;
                 }
               }
-            } else if (uq.size() >= kQueueLimit) uq_dropped++;
-            else {
+            } else {
+              if (be201_tx) be201::prepare_single(uq, agg, frame, len, stop);
               const uint64_t t_q = now_us();
               uq.push_back({std::vector<uint8_t>(frame, frame + len), rate, data, {}, t_q});
               if (data) {
@@ -1662,7 +1706,7 @@ int main(int argc, char **argv) {
             if (mcastq.size() >= 256) uq_dropped++;
             else mcastq.push_back({std::vector<uint8_t>(frame, frame + len), rate, data, {}, now_us()});
           } else {
-            dev.transmit(frame, len, rate);
+            submit_mcast(frame, len, rate);
           }
         } else if (req.type == kRejoinRequest) {
           if (sta && sta->yielded()) {
@@ -1684,6 +1728,7 @@ int main(int argc, char **argv) {
               ++input_frames;
           }
         } else if (req.type == RADIO_LINK_SET_ADDRESS && req.payload.size() == 6) {
+          admission = {};
           const bool had_addr = (dev_address[0] | dev_address[1] | dev_address[2] |
                                  dev_address[3] | dev_address[4] | dev_address[5]) != 0;
           const bool mac_changed = std::memcmp(dev_address, req.payload.data(), 6) != 0;
@@ -1694,6 +1739,7 @@ int main(int argc, char **argv) {
              * activity timers so no stale session or filter survives rotation. */
             if constexpr (caps.supports_aggregate) {
               if (agg.step != Agg::Off) {
+                be201::cancel_tx_addba(uq);
                 if (agg.step == Agg::Agreed) {
                   dev.agg_enable(false);
                   dev.agg_flush();
@@ -1702,18 +1748,17 @@ int main(int argc, char **argv) {
                 agg.pause = awdl_sched::PeerPauseState{};
                 agg.gate_since_us = 0;
                 agg.gate_kind = 0;
-                agg.step = Agg::Off;
-                agg.answered = agg.refused = agg.delba = false;
+                be201::reset_tx_negotiation(agg);
               }
               agg.wait.clear();
               agg.bulk_wait_count = 0;
-              agg.have_dest = false;
+              agg.have_dest = agg.switch_pending = false;
               demand = {};
               retry_vht = false;
-              burst_us = 0;
+              agg.activity = {};
+              agg.kept = {};
               stopped_us = now_us();
               agg.dest_frames = 0;
-              agg.last_peer_us = 0;
               agg.bulk = awdl::BaTxBulk{};
             }
             if constexpr (caps.supports_rx_ba) {
@@ -1764,8 +1809,11 @@ int main(int argc, char **argv) {
           static const uint8_t zero[6] = {};
           have_filter = std::memcmp(bssid_filter, zero, 6) != 0;
         } else if (req.type == RADIO_LINK_SET_CHANNEL && req.payload.size() == 1) {
+          admission = {};
           const uint8_t ch = req.payload[0];
+          const auto previous_channel = dev.channel();
           dev.set_channel(ch, ch <= 14 ? 20 : opt.width);
+          if (dev.channel() != previous_channel) beacon_heard = false;
           update_listener();
         }
       }
@@ -1780,6 +1828,7 @@ int main(int argc, char **argv) {
         decltype(ba_rx_events)::Event ev{};
         while (ba_rx_events.pop(ev)) {
           if (ev.is_delba) {
+            recipient_delbas.cancel(ev.delba_peer, ev.delba_tid);
             be201::cancel_rx_ba(uq, ev.delba_peer, ev.delba_tid);
             if constexpr (std::is_same_v<Dev, IwxDevice>)
               dev.remove_rx_ba(ev.delba_tid, ev.delba_peer);
@@ -1789,6 +1838,7 @@ int main(int argc, char **argv) {
             continue;
           }
           const awdl::AddbaRequest &r = ev.addba;
+          if (recipient_delbas.defer_addba(uq, r.peer, r.tid)) continue;
           if (!r.immediate) {
             be201::cancel_rx_ba(uq, r.peer, r.tid);
             continue;
@@ -1807,6 +1857,9 @@ int main(int argc, char **argv) {
                        std::to_string(ba_kept_out) + ")");
           }
           bool decline = decline_ba || kept_out;
+          if constexpr (std::is_same_v<Dev, IwxDevice>) {
+            if (!decline && !dev.rx_ba_open(r.peer, r.tid) && !be201::rx_ba_admit_room(uq)) decline = true;
+          }
           if (!decline) {
             if (!dev.add_rx_ba(r.peer, r.tid, r.ssn, r.window, r.token)) {
               if constexpr (std::is_same_v<Dev, IwxDevice>) decline = true;
@@ -1846,14 +1899,16 @@ int main(int argc, char **argv) {
             log_line(std::string("Ma: ADDBA answer") + (may_send() ? "" : " (not sent)") + ":" + hexs);
           }
           if (may_send()) {
-            be201::queue_rx_ba(uq, answer, sizeof(answer), r.tid);
-            if (decline) ba_declined++;
+            if (!be201::queue_rx_ba(uq, answer, sizeof(answer), r.tid)) {
+              ++uq_dropped;
+            } else if (decline) ba_declined++;
             else ba_answers++;
           } else be201::cancel_rx_ba(uq, r.peer, r.tid);
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             uint8_t ev_peer[6] = {};
             uint8_t ev_tid = 0;
             while (dev.take_closed_rx_ba(ev_peer, ev_tid)) queue_recipient_delba(ev_peer, ev_tid);
+            if (bz_card && listener_ready) dev.drain_bz_rx_delba(queue_recipient_delba);
           }
         }
       } else {
@@ -1865,78 +1920,61 @@ int main(int argc, char **argv) {
        * is never set on the others). */
       if constexpr (caps.supports_aggregate) if (agg.on) {
         const uint64_t t = now_us();
-        const auto back_to_uq = [&] {
-          /* Frames held for the aggregate queue go the ordinary way, first. */
-          while (!agg.wait.empty()) {
-            if (agg.wait.back().size() >= 1200) --agg.bulk_wait_count;
-            uq.push_front({std::move(agg.wait.back()), TxRate{}, true});
-            agg.wait.pop_back();
-          }
-        };
         const auto cooldown = [&](const uint8_t *peer, uint64_t legacy_retry) {
           if (!be201_tx) {
             agg.retry_us = legacy_retry;
             return;
           }
           demand.failed(peer, t);
-          if (!std::memcmp(agg.dest, peer, 6)) agg.have_dest = false;
-        };
-        const auto end_agreement = [&] {
-          if (agg.direct) return;
-          static constexpr uint8_t bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-          uint8_t delba[awdl::kDelbaLength];
-          awdl::build_delba(delba, agg.peer, dev_address, bssid, 0, true, ++mgmt_seq);
-          uq.push_front({std::vector<uint8_t>(delba, delba + sizeof(delba)), TxRate{}, false, {}, t, be201_tx});
-        };
-        const auto stop = [&](const char *why, bool drain_attempted = false) {
-          /* Snapshot the live asking/agreed state before returning to idle (#4). */
-          if (agg.step != Agg::Off) log_agg_snapshot();
-          if (agg.step == Agg::Agreed) {
-            dev.agg_enable(false);
-            if (!drain_attempted) dev.agg_flush();
-          }
-          if (agg.pause.paused) dev.agg_pause(false);
-          agg.pause = awdl_sched::PeerPauseState{};
-          agg.gate_since_us = 0;
-          agg.gate_kind = 0;
-          back_to_uq();
-          if (be201_tx) {
-            stopped_us = now_us();
-            agg.asks = agg.stalls = 0;
-            agg.retry_us = 0;
-            agg.kept_check = false;
-          }
-          agg.step = Agg::Off;
-          agg.confirmed_bulk_us = 0;
-          agg.answered = agg.refused = agg.delba = false;
-          log_line(std::string("aggregate: stopped (") + why + ")");
+          if (!std::memcmp(agg.dest, peer, 6)) agg.have_dest = agg.switch_pending = false;
         };
         /* The peer's station was replaced (a receive session with another peer). */
         if (agg.step != Agg::Off && dev.ba_epoch() != agg.epoch) stop("peer station replaced");
         const bool was_bulk = agg.bulk.bulk;
-        const bool burst = agg.have_dest && (retry_vht || (t >= burst_us && t - burst_us <= 100000));
+        if (agg.switch_pending && (!agg.have_dest || agg.step != Agg::Off || !dev.healthy()))
+          agg.switch_pending = false;
         const bool same = !std::memcmp(agg.dest, agg.peer, 6);
-        if (be201_tx && agg.step != Agg::Off && agg.delba) {
+        const bool want_switch = agg.have_dest && !same && agg.activity.switch_requested(t, retry_vht);
+        if (be201::peer_delba_stops_tx(agg, be201_tx)) {
           ++agg.delbas;
           stop("peer ended Block Ack session");
         }
-        if (be201_tx && burst && !same && agg.step == Agg::Agreed && t >= agg.last_peer_us &&
-            be201::can_switch(t - agg.last_peer_us, dev.agg_queued(), agg.wait.size())) {
-          end_agreement();
+        if (be201_tx && want_switch && agg.step == Agg::Agreed && t >= agg.activity.last_peer_us &&
+            be201::can_switch(t - agg.activity.last_peer_us, dev.agg_queued(), agg.wait.size())) {
           stop("idle queue requested by another bulk peer");
+          agg.switch_pending = true; // DELBA can outlast the requesting peer's burst.
         }
-        if (be201_tx) agg.bulk.bulk = burst && (agg.step == Agg::Off || same);
+        const bool burst = agg.have_dest && agg.activity.requested(t, retry_vht, agg.switch_pending);
+        if (be201_tx) agg.bulk.bulk = agg.activity.bulk_active(t, agg.step == Agg::Off, burst, same && retry_vht);
         else agg.bulk.note(t, agg.dest_frames, agg.step == Agg::Agreed);
         /* Record a snapshot when a bulk send ends so reports never show only a
          * later idle line (#4). */
         if (was_bulk && !agg.bulk.bulk && agg.step != Agg::Off) log_agg_snapshot();
-        if (keep_ba_session && !was_bulk && agg.bulk.bulk && agg.step == Agg::Agreed &&
-            (!be201_tx || (!agg.kept_check && dev.agg_stats().acked))) {
+        // Resolve old completions before submitting any newly admitted frames.
+        if (agg.step == Agg::Agreed && agg.kept.checking) {
           const auto &a = dev.agg_stats();
-          agg.kept_check = true;
-          agg.kept_frames = a.frames - (be201_tx ? dev.agg_queued() : 0);
-          agg.kept_acked = a.acked;
-          log_line("aggregate: new send on the kept Block Ack session");
+          const auto check = agg.kept.check(a.frames, a.acked, be201_tx ? dev.agg_queued() : 0);
+          if (check == awdl::KeptSendCheck::Acked) {
+            demand.acked(agg.peer);
+          } else if (check == awdl::KeptSendCheck::Stalled) {
+            if (be201_tx) dev.agg_note_no_ba(agg.peer, agg.kept.base_acked);
+            char detail[128];
+            std::snprintf(detail, sizeof(detail),
+                          "no Block Acks on the kept session after %llu frames; falling back to single-frame queue",
+                          static_cast<unsigned long long>(a.frames - agg.kept.base_frames));
+            if (be201_tx && a.acked > agg.kept.base_acked) {
+              demand.acked(agg.peer);
+              stop("late Block Ack on the kept session, preserving peer rate mode", true);
+            } else {
+              cooldown(agg.peer, t + awdl::ba_tx_backoff_us(be200_shared));
+              stop(detail, be201_tx);
+            }
+          }
+        }
+        if (!be201_tx && keep_ba_session && !was_bulk && agg.bulk.bulk && agg.step == Agg::Agreed) {
+          const auto &a = dev.agg_stats();
+          agg.kept = {.checking = true, .base_frames = a.frames, .base_acked = a.acked};
+          if (a.acked) log_line("aggregate: new send on the kept Block Ack session");
         }
         // Lost completions must not keep the poll loop busy forever, even
         // when this was the last burst and no new peer requests the queue.
@@ -1944,32 +1982,36 @@ int main(int argc, char **argv) {
             be201::can_setup(stopped_us, t, dev.agg_queued())) {
           dev.agg_reset_peer(); // Failure marks the device for reset.
         }
-        if (agg.step == Agg::Off && agg.bulk.bulk && agg.have_dest && t >= agg.retry_us &&
-            (!be201_tx || (dev.healthy() && !dev.agg_queued() &&
-                           std::none_of(uq.begin(), uq.end(), [](const Unicast &f) {
-                             return f.ends_ba && !f.tx.finished();
-                           })))) {
+        // A kept session can stop mid-tick while bulk still describes the old peer.
+        const bool want_setup = be201_tx ? (agg.have_dest && agg.activity.requested(t, retry_vht, agg.switch_pending))
+                                         : (agg.bulk.bulk && agg.have_dest);
+        if (agg.step == Agg::Off && want_setup && t >= agg.retry_us && may_send() &&
+            (be201_tx ? dev.healthy() && be201::setup_queue_ready(uq, agg.dest, agg.switch_pending) &&
+                            !dev.agg_queued()
+                      : be201::legacy_setup_ready(uq, agg.dest))) {
+          agg.switch_pending = false;
           retry_vht = false;
           agg.direct = false;
-          if (dev.agg_setup(agg.dest, opt.channel > 14 && opt.width >= 80, true)) {
+          const bool setup_ok = dev.agg_setup(agg.dest, opt.channel > 14 && opt.width >= 80, true);
+          if constexpr (std::is_same_v<Dev, IwxDevice>) {
+            if (bz_card && listener_ready) dev.drain_bz_rx_delba(queue_recipient_delba);
+          }
+          if (setup_ok) {
             std::memcpy(agg.peer, agg.dest, 6);
             if (be201_tx) {
+              agg.kept = {};
               agg.last_agg_us = 0;
-              agg.last_bulk_us = agg.confirmed_bulk_us = 0;
+              agg.activity.peer_burst_us = agg.activity.burst_us;
+              agg.confirmed_bulk_us = 0;
               if (std::memcmp(agg.sched_peer, agg.peer, 6)) {
                 agg.have_sched_peer = false;
                 agg.sched_rx_us = 0;
               }
             }
             agg.epoch = dev.ba_epoch();
-            agg.step = Agg::Asking;
-            agg.asks = 0;
-            agg.token++;
+            be201::begin_tx_negotiation(agg, t);
             agg.peer_window = awdl::kBaWindowMax;
-            agg.ask_started_us = t;
-            agg.last_ask_us = agg.rest_until_us = 0;
-            agg.last_peer_us = t;
-            agg.answered = agg.refused = agg.delba = false;
+            agg.activity.last_peer_us = t;
             /* Open promiscuous + mgmt receive BEFORE sending the first ADDBA
              * request so the peer's ADDBA response is never dropped (#4); on
              * the station's channel SameChannelProbe bounds this to <= 250 ms. */
@@ -1984,11 +2026,12 @@ int main(int argc, char **argv) {
         if (agg.step == Agg::Asking) {
           const bool probe = be201_tx && be201::probe_direct(agg.asks,
               t - agg.last_ask_us >= awdl::kBaTxAskIntervalUS, agg.answered, agg.refused);
-          if ((agg.answered && !(be201_tx && agg.refused)) || probe) {
+          if ((agg.answered && !agg.refused) || probe) {
             agg.direct = probe;
-            agg.answered = false;
             if (dev.agg_enable(true)) {
+              agg.answered = false;
               const auto &a = dev.agg_stats();
+              be201::cancel_tx_addba(uq);
               if (be201_tx) {
                 agg.peer_bulk = {};
                 progress = {t, 0};
@@ -2000,7 +2043,7 @@ int main(int argc, char **argv) {
               agg.agree_frames = a.frames;
               agg.agree_notifs = a.notifs;
               agg.agree_singles = a.singles;
-              agg.kept_check = false;
+              agg.kept = {};
               if (probe) log_line("aggregate: no ADDBA answer after " + std::to_string(agg.asks) +
                                   " asks, probing direct TID=0 QoS TX");
               else log_line("aggregate: the peer agreed (window " + std::to_string(agg.peer_window) + "); sending A-MPDUs");
@@ -2008,17 +2051,16 @@ int main(int argc, char **argv) {
               agg.setup_failures++;
               cooldown(agg.peer, t + 10000000);
               stop("the firmware refused aggregation");
-              if (be201_tx) end_agreement();
             }
           } else if (agg.refused) {
-            agg.refused = false;
             agg.refusals++;
             cooldown(agg.peer, t + awdl::kBaTxFailBackoffUS);
             stop("the peer refused Block Ack; falling back to single-frame queue");
-          } else if (!agg.bulk.bulk && t - agg.last_peer_us > 15000000) {
+          } else if (!agg.bulk.bulk && t - agg.activity.last_peer_us > 15000000) {
             stop("peer idle during ADDBA negotiation");
-          } else if (agg.asks >= awdl::kBaTxAskMax ||
-                     (agg.ask_started_us && t - agg.ask_started_us >= awdl::kBaTxAskTimeoutUS)) {
+          } else if (const auto timeout = be201::ask_timeout(agg, t); timeout == be201::AskTimeout::Cancel) {
+            stop("ADDBA timed out before submission");
+          } else if (timeout == be201::AskTimeout::Cooldown) {
             /* Concurrent mode on the BE211 shares the radio with a Wi-Fi
              * station; a peer can disappear or be off-channel during the
              * whole negotiation (2026-12-14: 20 asks, 0 answers while the
@@ -2032,20 +2074,21 @@ int main(int argc, char **argv) {
           } else if (t >= agg.rest_until_us &&
                      (!agg.last_ask_us || t - agg.last_ask_us >= awdl::kBaTxAskIntervalUS) &&
                      (agg.asks == 0 || !(agg.have_sched_peer && agg.sched.shouldPause(t)))) {
-            if (may_send()) {
+            if (may_send() && (!be201_tx || !be201::unsent_tx_addba(uq, agg.peer)) && be201::mgmt_room(uq)) {
               static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
               uint8_t ask[awdl::kAddbaResponseLength];
               awdl::build_addba_request(ask, agg.peer, dev_address, kAwdlBssid, agg.token, 0, 64, dev.agg_seq(),
                                         ++mgmt_seq);
-              uq.push_front({std::vector<uint8_t>(ask, ask + sizeof(ask)), TxRate{}, false});
-              agg.asks++;
-              agg.asks_total++;
-              agg.last_ask_us = t;
+              be201::queue_tx_addba(uq, ask, sizeof(ask));
+              if (!be201_tx) {
+                agg.asks++;
+                agg.asks_total++;
+                agg.last_ask_us = t;
+              }
             }
           }
         }
         if (agg.step == Agg::Agreed && agg.delba) {
-          agg.delba = false;
           agg.delbas++;
           log_agg_snapshot();
           dev.agg_enable(false);
@@ -2053,11 +2096,7 @@ int main(int argc, char **argv) {
           dev.agg_flush();
           agg.pause = awdl_sched::PeerPauseState{};
           back_to_uq();
-          agg.step = Agg::Asking;
-          agg.asks = 0;
-          agg.token++;
-          agg.ask_started_us = t;
-          agg.last_ask_us = 0;
+          be201::begin_tx_negotiation(agg, t);
           if (!listener_shares_sta_channel() && !dev.promiscuous()) dev.set_promiscuous(true);
           log_line("aggregate: the peer ended our Block Ack session; asking again");
         }
@@ -2066,7 +2105,6 @@ int main(int argc, char **argv) {
           if (a.acked > 0) demand.acked(agg.peer);
           if (progress.expired(t, a.frames, dev.agg_queued())) {
             stop("no TX completion for five seconds");
-            end_agreement();
             cooldown(agg.peer, 0);
           }
         }
@@ -2082,7 +2120,7 @@ int main(int argc, char **argv) {
                be201::within_us(t, agg.last_agg_us, 500000));
           const bool have_peer_sched = agg.have_sched_peer && std::memcmp(agg.sched_peer, agg.peer, 6) == 0;
           const bool active_flow = be201_tx
-              ? be201::agg_tx_flow_active(true, agg.bulk.bulk, false, agg.bulk_wait_count, agg.last_bulk_us, t)
+              ? be201::agg_tx_flow_active(agg.bulk_wait_count, agg.activity.peer_burst_us, t)
               : moving || dev.agg_queued() > 0 || !agg.wait.empty();
           const bool want = active_flow && have_peer_sched && agg.sched.shouldPause(t);
           const auto before = agg.pause;
@@ -2115,23 +2153,35 @@ int main(int argc, char **argv) {
            * sent now go unanswered, cost the firmware its rate and can end the
            * session. They wait here, as `uq` does for single frames (#744). */
           const bool visit_hold = be200_shared && yield.visiting(t);
+          // Wait for the single-frame prefix, including in-flight retries.
+          const bool pending_prefix = be201_tx && !agg.wait.empty() && be201::uq_has_pending_peer_data(uq, agg.peer);
           while (agg.step == Agg::Agreed && !agg.wait.empty() && !agg.pause.paused && !draining && !visit_hold &&
+                 !pending_prefix && may_send() &&
                  !(be201_card && pm_yield && yield.visiting(t) &&
                    be201::mute_awdl_during_visit(be201_tx, ap_busy_logged)) &&
                  dev.agg_queued() < agg_cap) {
-            const bool bulk_frame = agg.wait.front().size() >= 1200;
-            if (!awdl::build_qos_data(agg.wait.front().data(), agg.wait.front().size(), 0, dev.agg_seq(), qos)) {
-              uq.push_back({std::move(agg.wait.front()), TxRate{}, true});
+            auto &pending = agg.wait.front();
+            const bool bulk_frame = pending.frame.size() >= 1200;
+            if (!awdl::build_qos_data(pending.frame.data(), pending.frame.size(), 0, dev.agg_seq(), qos) ||
+                !be201::valid_tx_frame(qos.data(), qos.size())) {
+              std::move(pending).restore(uq.emplace_back());
               if (bulk_frame) --agg.bulk_wait_count;
               agg.wait.pop_front();
+              if (be201_tx) break; // The fallback frame is now a pending prefix.
               continue;
             }
+            // Old completions must be included in the baseline for the new send.
+            if (be201_tx) {
+              const bool was_armed = agg.kept.armed;
+              if (!agg.kept.before_submit(dev.agg_queued(), a.frames, a.acked, pending.gen)) break;
+              if (was_armed && agg.kept.checking)
+                log_line("aggregate: new send on the kept Block Ack session");
+            }
             if (agg_transmit(qos, agg_r) < 0) break;
-            if (bulk_frame) --agg.bulk_wait_count;
+            if (bulk_frame) agg.activity.submitted(t, agg.bulk_wait_count, be201_tx);
             agg.wait.pop_front();
             agg.last_agg_us = t;
             if (bulk_frame) {
-              agg.last_bulk_us = t;
               if (be201::peer_live(agg.confirmed_bulk_us, t)) agg.confirmed_bulk_us = t;
             }
             agg_sent = true;
@@ -2144,39 +2194,12 @@ int main(int argc, char **argv) {
               awdl::ba_tx_session_idle(agg.bulk.bulk, agg.wait.size(), dev.agg_queued(), agg.last_agg_us,
                                        agg.agreed_us, t,
                                        bz_card ? awdl::kBzBaTxIdleEndUS : awdl::kBaTxIdleEndUS)) {
-            static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-            uint8_t delba[awdl::kDelbaLength];
-            awdl::build_delba(delba, agg.peer, dev_address, kAwdlBssid, 0, true, ++mgmt_seq);
             stop(agg.direct ? "direct QoS send finished" : "bulk send finished; ended our Block Ack session");
             /* This session did produce Block Acks: forgive earlier stalls, so a
              * once-broken peer does not keep aggregation off for the rest of the
              * radio's life. */
             agg.stalls = 0;
             demand.acked(agg.peer);
-            if (!agg.direct) uq.push_front({std::vector<uint8_t>(delba, delba + sizeof(delba)), TxRate{}, false});
-          }
-          if (agg.step == Agg::Agreed && agg.kept_check) {
-            const auto check = awdl::ba_tx_kept_send_check(
-                a.frames - agg.kept_frames - (be201_tx ? dev.agg_queued() : 0), a.acked - agg.kept_acked);
-            if (check == awdl::KeptSendCheck::Acked) {
-              agg.kept_check = false;
-              demand.acked(agg.peer);
-            } else if (check == awdl::KeptSendCheck::Stalled) {
-              agg.kept_check = false;
-              if (be201_tx) dev.agg_note_no_ba(agg.peer, agg.kept_acked);
-              char detail[128];
-              std::snprintf(detail, sizeof(detail),
-                            "no Block Acks on the kept session after %llu frames; falling back to single-frame queue",
-                            static_cast<unsigned long long>(a.frames - agg.kept_frames));
-              if (be201_tx && a.acked > agg.kept_acked) {
-                demand.acked(agg.peer);
-                stop("late Block Ack on the kept session, preserving peer rate mode", true);
-              } else {
-                cooldown(agg.peer, t + awdl::ba_tx_backoff_us(be200_shared));
-                stop(detail, be201_tx);
-              }
-              end_agreement();
-            }
           }
           if (agg.step == Agg::Agreed &&
               (be201_tx ? be201::stalled(dev.agg_using_he80(), a.frames - dev.agg_queued(), a.acked)
@@ -2196,6 +2219,7 @@ int main(int argc, char **argv) {
                 // The old HE queue and TLC peer have already been retired.
                 stop("HE80 A-MPDU got no Block Ack", true);
                 demand.retry_now(agg.peer, now_us());
+                agg.switch_pending = false;
                 std::memcpy(agg.dest, agg.peer, 6);
                 agg.have_dest = retry_vht = true;
               } else if (a.acked) {
@@ -2224,10 +2248,6 @@ int main(int argc, char **argv) {
               agg.retry_us = awdl::ba_tx_retry_us(++agg.stalls, t);
               stop(detail);
             }
-            /* The peer still holds the session it agreed to: end it (DELBA), as
-             * after a finished bulk send, so its receive side does not keep
-             * waiting for aggregate sequence numbers that will never come (#39). */
-            end_agreement();
             if (!be201_tx && agg.stalls >= awdl::kBaTxStallLimit)
               log_line("aggregate: no Block Acks again; next attempt in " +
                        std::to_string(awdl::kBaTxLongBackoffUS / 1000000) + " s");
@@ -2242,6 +2262,7 @@ int main(int argc, char **argv) {
           if (yield.paused && !sta->yielded()) {
             yield.resumed(t);
             be201_yield_starter.reset_window(t);
+            tx_input_filter.on_resume(t);
             rx_backlog.on_resume(t);
           }
           const auto &sp = dev.sta_params();
@@ -2273,8 +2294,9 @@ int main(int argc, char **argv) {
             if (ap_share) {
               interactive = click_watch.tick(t, sta->tx_offered_bytes());
             } else {
-              tx_in = input_watch.tick(t, input_frames);
               const auto drain_us = be201_tx || !ap_busy_logged ? be201::kRxBacklogDrainUS : be201::kFallbackRxDrainUS;
+              const auto effective_tx_small = tx_input_filter.sample(t, yield.paused, input_frames, drain_us);
+              tx_in = input_watch.tick(t, effective_tx_small);
               const auto effective_rx_small = rx_backlog.sample(t, yield.paused, sta->rx_small_data_frames(), drain_us);
               rx_in = rx_input_watch.tick(t, effective_rx_small);
               interactive = tx_in || rx_in;
@@ -2289,7 +2311,7 @@ int main(int argc, char **argv) {
                 log_line(std::string("station: BE201 Wi-Fi active (") +
                          (down ? "down" : tx_in && rx_in ? "tx+rx" : tx_in ? "tx" : "rx") +
                          (be201_tx ? "); firmware dynamic airtime sharing after BA warmup"
-                                   : "); 300 ms AWDL bursts / 150 ms Wi-Fi visits"));
+                                   : "); 200 ms AWDL bursts / 200 ms Wi-Fi visits"));
               else
                 log_line(interactive ? "station: Windows is sending; short AWDL bursts after BA warmup"
                                      : "station: the access point is in use; a third of the air in 200 ms windows");
@@ -2302,7 +2324,8 @@ int main(int argc, char **argv) {
                   [&](const uint8_t *mac) { return dev.rx_ba_session_gen(mac); }, sta_yield::kBaGraceUS);
           }
           const bool defer = be201::defer_yield_for_interactive(be201_tx, ap_busy, ba_grace);
-          const uint64_t busy_pause = be201_interactive ? (be201_tx ? sta_yield::kBaGraceUS : be201::kInputBurstUS)
+          const uint64_t busy_pause = be201_interactive ? (be201_tx ? sta_yield::kBaGraceUS :
+              be201::kInputBurstUS)
               : nd_ap_pause(ba_grace, interactive, sta_yield::kBaGraceUS, sta_yield::kApBusyPauseUS);
           yield.idle_us = hold_for_ba ? 8000000ull : yield_idle_base;
           yield.max_pause_us = hold_for_ba ? 15000000ull
@@ -2325,10 +2348,12 @@ int main(int argc, char **argv) {
           if (a == sta_yield::Action::Pause && !sta->set_yield(true)) {
             yield.refused(t);
             be201_yield_starter.reset_window(t);
+            tx_input_filter.on_resume(t);
             rx_backlog.on_resume(t);
             a = sta_yield::Action::None;
           } else if (a == sta_yield::Action::Resume) {
             be201_yield_starter.reset_window(t);
+            tx_input_filter.on_resume(t);
             rx_backlog.on_resume(t);
             sta->set_yield(false);
           }
@@ -2448,7 +2473,7 @@ int main(int argc, char **argv) {
         if constexpr (std::is_same_v<Dev, IwxDevice>) {
           const uint64_t t_now = now_us();
           if (!bz_card) {
-            peer_station_active = dev.any_peer_station_active(t_now, awdl::kBaRxIdleEndUS, agg.last_peer_us);
+            peer_station_active = dev.any_peer_station_active(t_now, awdl::kBaRxIdleEndUS, agg.activity.last_peer_us);
           }
           const bool have_peer_sched =
               agg.have_sched_peer && std::memcmp(agg.sched_peer, agg.peer, 6) == 0;
@@ -2537,10 +2562,12 @@ int main(int argc, char **argv) {
           while (dev.take_closed_rx_ba(ev_peer, ev_tid)) queue_recipient_delba(ev_peer, ev_tid);
         }
       }
+      if (listener_ready && may_send()) recipient_delbas.flush(try_recipient_delba);
       if (pump()) busy = true;
       const bool uq_held = pm_yield && yield.visiting(now_us()) &&
                            (!be201_card || be201::mute_awdl_during_visit(be201_tx, ap_busy_logged));
-      if (inflight > 0 || (!uq.empty() && !uq_held) || !agg.wait.empty() || agg_queued() > 0) busy = true;
+      if (be201::tx_queues_busy(may_send(), slots.inflight() || agg_queued() > 0,
+                                (!uq.empty() && !uq_held) || !agg.wait.empty())) busy = true;
       {
         const uint64_t t_end = now_us(), d = t_end - loop_mark;
         loop_mark = t_end;

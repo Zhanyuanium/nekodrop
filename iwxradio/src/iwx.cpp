@@ -8,6 +8,7 @@
  * by side.
  */
 #include "iwx.h"
+#include "iwx_frame.h"
 #include "iwx_mld_cmd.h"
 
 #include "plat.h"
@@ -75,21 +76,6 @@ std::string hex(uint32_t v) {
   char b[16];
   plat_snprintf(b, sizeof(b), "0x%08x", v);
   return b;
-}
-
-/* Header length of an 802.11 frame, as net80211's ieee80211_get_hdrlen. */
-size_t hdrlen_80211(const uint8_t *f, size_t len) {
-  if (len < 10) return 0;
-  const uint8_t type = f[0] & 0x0c;
-  if (type == 0x04) { /* control */
-    const uint8_t sub = f[0] & 0xf0;
-    return (sub == 0xc0 || sub == 0xd0) ? 10 : 16; /* CTS/ACK : RTS etc. */
-  }
-  size_t h = 24;
-  if ((f[1] & 0x03) == 0x03) h += 6;       /* four addresses */
-  if (type == 0x08 && (f[0] & 0x80)) h += 2; /* QoS data */
-  if ((f[1] & 0x80) && type == 0x08 && (f[0] & 0x80)) h += 4; /* +HTC */
-  return h <= len ? h : 0;
 }
 
 uint16_t offload_header(unsigned hdrlen) {
@@ -1433,6 +1419,8 @@ bool IwxDevice::stop() {
   _same_chan_probe = false;
   _sta_visiting = _awdl_transfer_active = false;
   _ll_sta_on = _ll_awdl_on = _ll_unsupported = false;
+  _ll_dirty = false;
+  _ll_retry_us = 0;
   _use_mld = false;
   _ba_station = _agg_queue_enabled = _agg_active = false;
   _agg_slot = -1;
@@ -1847,9 +1835,10 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx, be201::RxBaSnapsho
           !_bz_rx_delba.record(p.addr, static_cast<uint8_t>(1u << t)))
         _log("Bz: RX DELBA queue full, notice dropped");
       if (!err) {
+        const uint64_t rm_seq = _last_cmd_rx_seq;
         if (snapshot) {
           uint16_t ssn = 0, win = 0;
-          if (close_rx_reorder(p.baid[t], &ssn, &win)) {
+          if (close_rx_reorder(p.baid[t], &ssn, &win, UINT64_MAX, rm_seq)) {
             snapshot->ssn[t] = ssn;
             snapshot->window[t] = win;
             snapshot->restorable |= static_cast<uint8_t>(1u << t);
@@ -1858,7 +1847,7 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx, be201::RxBaSnapsho
                  ", tid " + std::to_string(t) + ", falling back to DELBA");
           }
         } else {
-          close_rx_reorder(p.baid[t]);
+          close_rx_reorder(p.baid[t], nullptr, nullptr, UINT64_MAX, rm_seq);
         }
         be201::close_rx_ba_tid(p, t);
         if (late_listener()) bz_recount_ba_tids();
@@ -1870,9 +1859,10 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx, be201::RxBaSnapsho
   const int err = send_cmd(IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_STA_REMOVE_CMD),
                            &rm, sizeof(rm), late_listener(), nullptr);
   if (!late_listener() || !err) {
+    const uint64_t rm_seq = _last_cmd_rx_seq;
     // Discarding the station also retires TIDs whose BAID REMOVE failed.
     for (unsigned t = 0; t < 8; ++t)
-      if ((p.valid >> t) & 1) close_rx_reorder(p.baid[t]);
+      if ((p.valid >> t) & 1) close_rx_reorder(p.baid[t], nullptr, nullptr, UINT64_MAX, rm_seq);
     p = BzPeer{};
     if (_agg_slot == static_cast<int>(slot)) _agg_slot = -1;
     bz_recount_ba_tids();
@@ -2222,9 +2212,15 @@ bool IwxDevice::close_rx_reorder(uint32_t baid, uint16_t *final_ssn, uint16_t *f
       had_session = _reorder.session_state(baid, *final_ssn, *final_window);
     _reorder.close(baid);
   }
+  // Keep the insertion boundary in survivor coordinates. Replayed entries
+  // must release their slots before the next ADD poll can enqueue more RX.
+  const bool was_empty = _deferred_rx.empty();
+  const auto cancelled = [](const DeferredRx &d) { return d.cancelled; };
+  insert_pos -= std::count_if(_deferred_rx.begin(), _deferred_rx.begin() + insert_pos, cancelled);
+  std::erase_if(_deferred_rx, cancelled);
   if (flushed.empty()) return had_session;
   if (_cmd_depth == 0 && _rx_batch_depth == 0 && !_delivering_deferred && _nic_locks == 0 &&
-      _deferred_rx.empty()) {
+      was_empty) {
     for (auto &d : flushed) {
       d.meta.data = d.frame.data();
       d.meta.len = d.frame.size();
@@ -2241,6 +2237,12 @@ bool IwxDevice::close_rx_reorder(uint32_t baid, uint16_t *final_ssn, uint16_t *f
 void IwxDevice::retire_deferred_rx_baid(uint32_t baid, uint64_t max_seq) {
   be201::invalidate_deferred_baid(_deferred_rx, baid, IWX_RX_MPDU_REORDER_BAID_MASK,
                                   IWX_RX_MPDU_REORDER_BAID_SHIFT, max_seq);
+}
+
+bool IwxDevice::rx_ba_open(const uint8_t peer[6], uint8_t tid) const {
+  if (tid >= 8) return false;
+  return mld_path() ? !be201::closed_rx_ba_still_closed(_bz_peers, peer, tid)
+                    : !be201::closed_rx_ba_still_closed(_legacy_peers, peer, tid);
 }
 
 uint32_t IwxDevice::rx_ba_session_gen(const uint8_t peer[6]) const {
@@ -2398,15 +2400,15 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     /* A new token, SSN, or window is a new session with its own reorder state. */
     if (open && !be201::rx_ba_params_match(p.token[tid], p.ssn[tid], p.window[tid], token, ssn, window)) {
       const int old_rm = bz_baid_remove(p.baid[tid], tid, sta);
-      if (old_rm)
+      if (old_rm) {
         _log("Block Ack: old BAID " + std::to_string(p.baid[tid]) + " remove refused (" +
              std::to_string(old_rm) + "), station " + std::to_string(sta) + ", tid " +
              std::to_string(tid));
-      if (old_rm && _be201_txagg) {
         nic_unlock();
         return false;
       }
-      close_rx_reorder(p.baid[tid]);
+      const uint64_t rm_seq = _last_cmd_rx_seq;
+      close_rx_reorder(p.baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
       be201::close_rx_ba_tid(p, tid);
     }
     if (!((p.valid >> tid) & 1)) {
@@ -2466,8 +2468,13 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     cmd.remove_immediate_ba_tid = static_cast<uint8_t>(tid);
     cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
     status = IWX_ADD_STA_SUCCESS;
-    send_cmd_status(IWX_ADD_STA, &cmd, sizeof(cmd), &status);
-    close_rx_reorder(p.baid[tid]);
+    err = send_cmd_status(IWX_ADD_STA, &cmd, sizeof(cmd), &status);
+    if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+      nic_unlock();
+      return false;
+    }
+    const uint64_t rm_seq = _last_cmd_rx_seq;
+    close_rx_reorder(p.baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
     p.baid[tid] = 0xff;
     be201::close_rx_ba_tid(p, tid);
   }
@@ -2549,10 +2556,11 @@ bool IwxDevice::legacy_peer_drop(unsigned slot, bool emit_delba) {
          std::to_string(err) + ")");
     return false;
   }
+  const uint64_t rm_seq = _last_cmd_rx_seq;
   for (unsigned t = 0; t < 8; t++) {
     if (!((p.valid >> t) & 1)) continue;
-    close_rx_reorder(p.baid[t]);
-    if (emit_delba && _closed_rx_ba.size() < 32) {
+    close_rx_reorder(p.baid[t], nullptr, nullptr, UINT64_MAX, rm_seq);
+    if (emit_delba && _closed_rx_ba.size() < kLegacyBaPeers * 8) {
       ClosedRxBa c{};
       std::memcpy(c.addr, p.addr, 6);
       c.tid = static_cast<uint8_t>(t);
@@ -2696,7 +2704,7 @@ bool IwxDevice::retire_idle_rx_ba(uint64_t t_now, uint64_t idle_limit_us) {
       if (!((mask >> t) & 1)) continue;
       if (remove_rx_ba(t, addr)) {
         any_retired = true;
-        if (_closed_rx_ba.size() < 32) {
+        if (_closed_rx_ba.size() < kLegacyBaPeers * 8) {
           ClosedRxBa c{};
           std::memcpy(c.addr, addr, 6);
           c.tid = static_cast<uint8_t>(t);
@@ -3145,8 +3153,9 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
       if (bz_baid_remove(p.baid[tid], tid, bz_peer_sta_id(i))) {
         ok = false;
       } else {
+        const uint64_t rm_seq = _last_cmd_rx_seq;
+        close_rx_reorder(p.baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
         be201::close_rx_ba_tid(p, tid);
-        close_rx_reorder(p.baid[tid]);
       }
     }
     bz_recount_ba_tids();
@@ -3174,7 +3183,8 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
       ok = false;
       continue;
     }
-    close_rx_reorder(p.baid[tid]);
+    const uint64_t rm_seq = _last_cmd_rx_seq;
+    close_rx_reorder(p.baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
     p.baid[tid] = 0xff;
     be201::close_rx_ba_tid(p, tid);
     const bool holds_agg = (_agg_queue_enabled || _agg_active) && _agg_sta_id == sta_id;
@@ -4418,6 +4428,26 @@ int IwxDevice::transmit_on(TxRing &ring, const uint8_t *frame, size_t len, const
 
 /* ------------------------------------------------------------------ receive */
 
+// Publish all output before the first callback can poll again. During replay
+// the output replaces the popped input, ahead of later hardware events.
+template<class Operation>
+void IwxDevice::reorder_batch(Operation op) {
+  if (_flush_sink) return op();
+  std::vector<DeferredRx> batch;
+  {
+    struct ResetSink {
+      std::vector<DeferredRx> *&sink;
+      ~ResetSink() { sink = nullptr; }
+    } reset{_flush_sink};
+    _flush_sink = &batch;
+    op();
+  }
+  if (batch.empty()) return;
+  _deferred_rx.insert(_delivering_deferred ? _deferred_rx.begin() : _deferred_rx.end(),
+                      std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+  if (!_cmd_depth && !_rx_batch_depth && !_delivering_deferred) deliver_deferred();
+}
+
 void IwxDevice::handle_frame_release(uint8_t baid, uint16_t nssn) {
   if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, false, !_deferred_rx.empty())) {
     if (_deferred_rx.size() < 1024)
@@ -4425,7 +4455,7 @@ void IwxDevice::handle_frame_release(uint8_t baid, uint16_t nssn) {
                               .seq = ++_deferred_rx_seq});
     return;
   }
-  _reorder.release(baid, nssn);
+  reorder_batch([&] { _reorder.release(baid, nssn); });
 }
 
 void IwxDevice::deliver_deferred() {
@@ -4436,7 +4466,7 @@ void IwxDevice::deliver_deferred() {
     _deferred_rx.pop_front();
     if (d.cancelled) continue;
     if (d.release) {
-      _reorder.release(d.release_baid, d.release_nssn);
+      reorder_batch([&] { _reorder.release(d.release_baid, d.release_nssn); });
       continue;
     }
     d.meta.data = d.frame.data();
@@ -4451,7 +4481,7 @@ int IwxDevice::poll() {
   if (!_rx_stat) return 0;
   if (_cmd_depth == 0) {
     deliver_deferred();
-    _reorder.expire(now_us());
+    reorder_batch([&] { _reorder.expire(now_us()); });
   }
   /* Bz publishes a 16-bit producer index in the status word and 4-byte
    * completions carrying the buffer's rbid; the older families use
@@ -4797,7 +4827,12 @@ void IwxDevice::handle_mpdu(const uint8_t *payload, size_t len, bool rada) {
 }
 
 void IwxDevice::rx_in(const RxFrame &f, uint32_t reorder_data, bool amsdu, bool last_subframe) {
-  if (!_reorder.frame(f, reorder_data, amsdu, last_subframe, now_us())) emit_rx(f);
+  const auto receive = [&] {
+    if (!_reorder.frame(f, reorder_data, amsdu, last_subframe, now_us())) emit_rx(f);
+  };
+  const unsigned baid = (reorder_data & IWX_RX_MPDU_REORDER_BAID_MASK) >> IWX_RX_MPDU_REORDER_BAID_SHIFT;
+  if (_reorder.has_held(baid)) reorder_batch(receive);
+  else receive(); // At most one output. Keep in-order frames in the DMA buffer.
 }
 
 void IwxDevice::emit_rx(const RxFrame &f) {
