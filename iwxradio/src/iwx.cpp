@@ -1535,6 +1535,7 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
   }
   slot.pending = true;
   slot.want_resp = want_resp;
+  slot.baid_rejected = false;
   slot.resp.clear();
   ring.queued++;
   ring.cur = (ring.cur + 1) % wrap(); /* the pointer wraps at 256 (65536 on AX210), not at the ring */
@@ -1555,11 +1556,12 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
 }
 
 int IwxDevice::take_cmd_response(CmdSlot &slot, std::vector<uint8_t> *resp) {
+  _last_cmd_rx_seq = slot.rx_seq;
   if (slot.want_resp) {
+    if (slot.baid_rejected) return kBaidRejected;
     if (slot.resp.empty()) return EIO; /* failed, or the response was too long */
     if (resp) *resp = std::move(slot.resp);
   }
-  _last_cmd_rx_seq = slot.rx_seq;
   return 0;
 }
 
@@ -2368,6 +2370,14 @@ std::string IwxDevice::bz_boot_regs() {
          hex(read_umac_prph(0xa03088)) + ", func scratch " + hex(rd(IWX_CSR_FUNC_SCRATCH));
 }
 
+bool IwxDevice::retire_bz_rx_ba_for_add(BzPeer &p, unsigned tid, int remove_result) {
+  // Other Bz cards may retry ADD when firmware explicitly rejects an already absent BAID.
+  if (remove_result && (_be201_txagg || remove_result != kBaidRejected || !healthy())) return false;
+  close_rx_reorder(p.baid[tid], nullptr, nullptr, UINT64_MAX, _last_cmd_rx_seq);
+  be201::close_rx_ba_tid(p, tid);
+  return true;
+}
+
 bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uint16_t window,
                           uint8_t token) {
   if (tid >= 8 || !_mac_added) return false;
@@ -2404,12 +2414,11 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
         _log("Block Ack: old BAID " + std::to_string(p.baid[tid]) + " remove refused (" +
              std::to_string(old_rm) + "), station " + std::to_string(sta) + ", tid " +
              std::to_string(tid));
+      }
+      if (!retire_bz_rx_ba_for_add(p, tid, old_rm)) {
         nic_unlock();
         return false;
       }
-      const uint64_t rm_seq = _last_cmd_rx_seq;
-      close_rx_reorder(p.baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
-      be201::close_rx_ba_tid(p, tid);
     }
     if (!((p.valid >> tid) & 1)) {
       uint32_t baid = 0;
@@ -4733,6 +4742,11 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   if (!(qid & 0x80) && qid == IWX_DQA_CMD_QUEUE && idx < int(_cmd_slots.size())) {
     CmdSlot &slot = _cmd_slots[idx];
     if (slot.pending) {
+      // REMOVE has no generic status word. Only a valid BAID reply with the failure
+      // bit set is an explicit rejection. A missing or oversized reply remains EIO.
+      slot.baid_rejected = pkt->hdr.group_id == (IWX_DATA_PATH_GROUP | IWX_CMD_FAILED_MSK) &&
+                           pkt->hdr.cmd == IWX_RX_BAID_ALLOCATION_CONFIG_CMD &&
+                           mld_cmd::valid_reply(IWX_DATA_PATH_GROUP, len);
       if ((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && use_mld()) {
         const uint32_t reply_id = IWX_WIDE_ID(pkt->hdr.group_id & ~IWX_CMD_FAILED_MSK, pkt->hdr.cmd);
         _log("firmware command " + hex(reply_id) + cmd_name(reply_id) +

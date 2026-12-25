@@ -356,6 +356,7 @@ private:
   int virtual_sta_associate(unsigned sta, const uint8_t *peer);
   struct CmdSlot {
     uint64_t rx_seq = 0;
+    bool baid_rejected = false;
     bool pending = false, want_resp = false, narrow = false;
     std::vector<uint8_t> resp;
   };
@@ -402,6 +403,7 @@ private:
   void set_ltr();
 
   /* Firmware commands */
+  static constexpr int kBaidRejected = -1; // Distinct from transport errno values.
   int take_cmd_response(CmdSlot &slot, std::vector<uint8_t> *resp);
   int send_cmd(uint32_t id, const void *data, size_t len, bool want_resp,
                std::vector<uint8_t> *resp, unsigned timeout_ms = 2000);
@@ -689,6 +691,7 @@ private:
    * to a station (hardware, 7E40, 2026-12-01). Bz keeps its numbering. */
   unsigned bz_peer_sta_id(unsigned slot) const;
   BzPeer _bz_peers[kBzPeers];
+  bool retire_bz_rx_ba_for_add(BzPeer &p, unsigned tid, int remove_result);
   be201::PendingRxDelba _bz_rx_delba;
   unsigned _ba_logged = 0, _ba_rm_logged = 0;
   /* The listener link's session protection on Bz. */

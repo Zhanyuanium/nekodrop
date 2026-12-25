@@ -1575,11 +1575,13 @@ int main(int argc, char **argv) {
     while (!stopping() && dev.healthy()) {
       bool busy = dev.poll() > 0;
       update_listener();
-      if (bz_card && !mcastq.empty() && may_send()) {
+      if (bz_card && !mcastq.empty()) {
         /* In the peer's listening window, or after holding it long enough. */
         const uint64_t t = now_us();
-        if ((peer_any_us && t - peer_any_us <= kPeerWindowUS) ||
-            t - mcastq.front().queued_us >= kPeerHoldUS) {
+        if (!may_send()) {
+          tx_held_passive += be201::expire_passive_mcast(mcastq, t, kPeerHoldUS);
+        } else if ((peer_any_us && t - peer_any_us <= kPeerWindowUS) ||
+                   t - mcastq.front().queued_us >= kPeerHoldUS) {
           submit_mcast(mcastq.front().frame.data(), mcastq.front().frame.size(),
                        mcastq.front().rate);
           mcastq.pop_front();
@@ -1839,8 +1841,13 @@ int main(int argc, char **argv) {
           }
           const awdl::AddbaRequest &r = ev.addba;
           if (recipient_delbas.defer_addba(uq, r.peer, r.tid)) continue;
-          if (!r.immediate) {
-            be201::cancel_rx_ba(uq, r.peer, r.tid);
+          if (!r.immediate || !may_send()) {
+            be201::cancel_non_critical_rx_ba(uq, r.peer, r.tid);
+            continue;
+          }
+          // Even a decline needs a reply slot. Leave the current agreement intact on overflow.
+          if (!be201::rx_ba_response_room(uq, r.peer, r.tid)) {
+            ++uq_dropped;
             continue;
           }
           /* Bz: the firmware's receive sessions stall the peer. Each lasts
@@ -1896,14 +1903,12 @@ int main(int argc, char **argv) {
               std::snprintf(h, sizeof(h), " %02x", answer[i]);
               hexs += h;
             }
-            log_line(std::string("Ma: ADDBA answer") + (may_send() ? "" : " (not sent)") + ":" + hexs);
+            log_line("Ma: ADDBA answer:" + hexs);
           }
-          if (may_send()) {
-            if (!be201::queue_rx_ba(uq, answer, sizeof(answer), r.tid)) {
-              ++uq_dropped;
-            } else if (decline) ba_declined++;
-            else ba_answers++;
-          } else be201::cancel_rx_ba(uq, r.peer, r.tid);
+          if (!be201::queue_rx_ba(uq, answer, sizeof(answer), r.tid)) {
+            ++uq_dropped;
+          } else if (decline) ba_declined++;
+          else ba_answers++;
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             uint8_t ev_peer[6] = {};
             uint8_t ev_tid = 0;
