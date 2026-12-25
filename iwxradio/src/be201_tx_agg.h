@@ -35,6 +35,15 @@ constexpr bool within_us(uint64_t now, uint64_t since, uint64_t limit) {
   return since != 0 && now >= since && now - since < limit;
 }
 
+constexpr bool should_defer_rx(unsigned cmd_depth, bool delivering, bool queue_nonempty) {
+  return cmd_depth || (!delivering && queue_nonempty);
+}
+
+inline bool is_retired_tx_sa(bool has_retired, const uint8_t retired_sa[6],
+                             const uint8_t *frame, size_t len) {
+  return has_retired && len >= 16u && std::memcmp(frame + 10, retired_sa, 6) == 0;
+}
+
 constexpr bool route_via_agg(bool be201_tx, bool to_peer, bool agreed, bool agg_ready,
                              bool legacy_bulk, size_t len, bool has_queued,
                              uint64_t last_bulk_us, uint64_t last_agg_us, uint64_t now) {
@@ -54,17 +63,24 @@ constexpr bool agg_tx_flow_active(bool be201_tx, bool legacy_bulk, bool /*has_qu
 // the interactive detector while sustained 60+ Hz input triggers normally.
 struct RxBacklogFilter {
   uint64_t last_raw = 0, rx_small_suppressed = 0, yield_resumed_us = 0;
+  bool drop_first_after_resume = false;
+
+  void on_resume(uint64_t now) {
+    yield_resumed_us = now;
+    drop_first_after_resume = true;
+  }
 
   uint64_t sample(uint64_t now, bool paused, uint64_t raw, uint64_t drain_us = kRxBacklogDrainUS) {
     if (raw < last_raw) {
       rx_small_suppressed = raw;
     } else {
       const uint64_t delta = raw - last_raw;
-      if (paused || within_us(now, yield_resumed_us, drain_us))
+      if (paused || drop_first_after_resume || within_us(now, yield_resumed_us, drain_us))
         rx_small_suppressed += delta;
       else if (delta > kRxSmallMaxPerTick)
         rx_small_suppressed += delta - kRxSmallMaxPerTick;
     }
+    if (!paused) drop_first_after_resume = false;
     last_raw = raw;
     return raw - rx_small_suppressed;
   }
@@ -165,6 +181,11 @@ class RxBulkTrack {
 public:
   void reset() { *this = {}; }
 
+  void on_rx_ba_closed(const uint8_t peer[6]) {
+    for (auto &e : entries)
+      if (e.used && !std::memcmp(e.mac, peer, 6)) e.warmup_start_us = 0;
+  }
+
   void note(const uint8_t peer[6], uint64_t now, unsigned threshold = kBulkBurstFrames, unsigned weight = 1u) {
     if (!weight) return;
     auto &e = peer_slot(entries, peer);
@@ -211,30 +232,35 @@ public:
 };
 
 struct ActivePeerTracker {
-  uint8_t active_peer[6]{}, burst_peer[6]{};
-  uint64_t active_us = 0, burst_window_us = 0;
-  unsigned burst_frames = 0;
+  struct BurstEntry {
+    bool used = false;
+    uint8_t mac[6]{};
+    uint64_t window_us = 0, last_us = 0;
+    unsigned frames = 0;
+  } bursts[4]{};
+  uint8_t active_peer[6]{};
+  uint64_t active_us = 0;
 
   void reset() { *this = {}; }
   const uint8_t *active(uint64_t now) const {
     return peer_live(active_us, now) ? active_peer : nullptr;
   }
   bool note(const uint8_t peer[6], uint64_t now, bool be201_tx, unsigned weight) {
-    if (now < active_us || now < burst_window_us) reset();
+    if (now < active_us) reset();
     if (!weight) return active(now) && !std::memcmp(active_peer, peer, 6);
     // Legacy cards can refresh the previous owner with a single data frame.
     if (active_us && (!be201_tx || active(now)) && !std::memcmp(active_peer, peer, 6)) {
       active_us = now;
       return true;
     }
-    if (!within_us(now, burst_window_us, be201_tx ? 1000000 : 500000) ||
-        std::memcmp(burst_peer, peer, 6)) {
-      std::memcpy(burst_peer, peer, 6);
-      burst_window_us = now;
-      burst_frames = 0;
+    auto &e = peer_slot(bursts, peer);
+    if (now < e.last_us || !within_us(now, e.window_us, be201_tx ? 1000000 : 500000)) {
+      e.window_us = now;
+      e.frames = 0;
     }
-    burst_frames += weight;
-    if (burst_frames < bulk_burst_threshold(be201_tx) || active(now)) return false;
+    e.last_us = now;
+    e.frames += weight;
+    if (e.frames < bulk_burst_threshold(be201_tx) || active(now)) return false;
     std::memcpy(active_peer, peer, 6);
     active_us = now;
     return true;

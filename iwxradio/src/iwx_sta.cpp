@@ -1276,6 +1276,9 @@ void IwxDevice::sta_leave() {
           if (e) listener_require_reset();
         }
       }
+      // REMOVE can poll late MPDUs, especially after a failed BAID removal.
+      for (unsigned tid = 0; tid < 8; tid++)
+        if ((_sta_ba_tids >> tid) & 1) retire_deferred_rx_baid(_sta_baid[tid]);
       if (_sta_link_active && !_fw_error) {
         if (const int e = mld_sta_link_modify(false, IWX_LINK_CONTEXT_MODIFY_ACTIVE)) {
           _log("station: MLD link deactivate refused (" + std::to_string(e) + ")");
@@ -1368,14 +1371,14 @@ void IwxDevice::sta_leave() {
       }
       if (e) _log("station: could not flush before removing it (" + std::to_string(e) + ")");
     }
-    for (unsigned tid = 0; tid < 8; tid++) {
-      if ((_sta_ba_tids >> tid) & 1) close_rx_reorder(_sta_baid[tid]);
-    }
     if (_sta_sta_added && !_fw_error) {
       iwx_rm_sta_cmd rm{};
       rm.sta_id = IWX_STATION_ID;
       send_cmd(IWX_REMOVE_STA, &rm, sizeof(rm), false, nullptr);
     }
+    // Include MPDUs deferred by nested polling during REMOVE_STA.
+    for (unsigned tid = 0; tid < 8; tid++)
+      if ((_sta_ba_tids >> tid) & 1) close_rx_reorder(_sta_baid[tid]);
     if (_sta_binding_added && !_sta_shared_binding && !_fw.has_capa(IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
       iwx_time_quota_cmd tq{};
       for (unsigned i = 0; i < IWX_MAX_BINDINGS; i++) tq.quotas[i].id_and_color = htole32(IWX_FW_CTXT_INVALID);

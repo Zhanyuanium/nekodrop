@@ -508,6 +508,7 @@ private:
     bool amsdu = false, last_subframe = false;
   };
   std::deque<DeferredRx> _deferred_rx;
+  bool _delivering_deferred = false;
   unsigned _cmd_depth = 0;
   void deliver_deferred();
   RxReorder _reorder;

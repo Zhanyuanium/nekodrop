@@ -1226,7 +1226,7 @@ int main(int argc, char **argv) {
             "sustained multi-tick downlink input triggers on the eighth effective frame");
       CHECK(!rx(4550000, true, 20), "input hold expires during PM yield");
       constexpr uint64_t resume = 4575000;
-      filter.yield_resumed_us = resume;
+      filter.on_resume(resume);
       CHECK(!rx(resume, false, 20) && !rx(resume + 150000, false, 29) &&
             !rx(resume + 299999, false, 29),
             "pause and AP backlog drain window do not trigger downlink input");
@@ -1275,6 +1275,94 @@ int main(int argc, char **argv) {
       frames.push_back({true, 0x03000004});
       CHECK(retire() == 1 && !frames.back().raw && frames[1].raw,
             "DELBA after ADDBA reuse retires only the new generation");
+    }
+    for (bool first_addba : {false, true}) {
+      std::deque<bool> pending;
+      std::vector<bool> delivered;
+      unsigned depth = 0;
+      const auto hardware = [&](bool addba) {
+        if (be201::should_defer_rx(depth, false, !pending.empty())) pending.push_back(addba);
+        else delivered.push_back(addba);
+      };
+      ++depth;
+      hardware(first_addba);  // nested poll in a command
+      --depth;
+      hardware(!first_addba);
+      CHECK(delivered.empty() && pending.size() == 2 &&
+            be201::should_defer_rx(depth, false, true) && be201::should_defer_rx(1, true, false),
+            "hardware and direct emissions wait behind pending RX or a nested command");
+      while (!pending.empty()) {
+        const bool addba = pending.front();
+        pending.pop_front();
+        if (!be201::should_defer_rx(depth, true, !pending.empty())) delivered.push_back(addba);
+      }
+      CHECK(delivered.size() == 2 && delivered[0] == first_addba && delivered[1] != first_addba,
+            first_addba ? "nested poll preserves ADDBA then DELBA" : "nested poll preserves DELBA then ADDBA");
+    }
+    {
+      using namespace be201;
+      const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
+      uint8_t frame[24]{};
+      std::memcpy(frame + 10, a, 6);
+      CHECK(!is_retired_tx_sa(false, a, frame, sizeof(frame)) && !is_retired_tx_sa(true, a, frame, 15) &&
+            is_retired_tx_sa(true, a, frame, 16), "rotation rejects only complete retired SHM source addresses");
+      std::memcpy(frame + 10, b, 6);
+      CHECK(!is_retired_tx_sa(true, a, frame, sizeof(frame)), "new-SA SHM frames survive rotation");
+
+      PeerYieldStarter starter;
+      RxBulkTrack rx;
+      ActivePeerTracker tracker;
+      for (unsigned i = 0; i < 13; ++i) {
+        const auto *peer = i == 6 ? b : a;
+        const uint64_t now = 1000 + i * 50000;
+        const auto weight = bulk_frame_weight(true, 1480);
+        starter.note(peer, now, yield_start_weight(true, true, false, 1480));
+        rx.note(peer, now, kBulkBurstFrames, weight);
+        tracker.note(peer, now, true, weight);
+        const auto *owner = select_active_xfer_peer(true, true, b, true, now, 0, tracker, now);
+        if (i < 12) {
+          CHECK(!owner && !starter.count() && !rx.live(now), "interleaved candidates never pool weights");
+        } else {
+          CHECK(owner && !std::memcmp(owner, a, 6) && starter.count() == 24 &&
+                rx.live_for(a, now) && !rx.live_for(b, now), "A6 B1 A6 confirms A across all three trackers");
+        }
+      }
+    }
+    {
+      using namespace be201;
+      using sta_yield::Action;
+      const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
+      constexpr uint64_t start = 100000;  // relative time zero (timestamp 0 means unset)
+      RxBulkTrack rx;
+      sta_yield::Controller y;
+      y.max_pause_us = sta_yield::kBaGraceUS;
+      y.visit_us = y.min_back_us = sta_yield::kApBusyVisitUS;
+      y.busy_frames = kYieldStartFrames;
+      const auto grace = [&](uint64_t elapsed) {
+        return rx.any_ba_grace(start + elapsed, y.paused, [](const uint8_t *) { return true; },
+                               sta_yield::kBaGraceUS);
+      };
+      rx.note(a, start, 24, 24);
+      CHECK(grace(0) && grace(1400000), "A warms up for 1.4 s");
+      rx.on_rx_ba_closed(a);  // ADDBA follows DELBA before another tick
+      rx.note(a, start + 1400000);
+      CHECK(grace(1400000) && grace(2899999) && !grace(2900000), "same-tick reopen grants a fresh 1.5 s");
+
+      rx.reset();
+      y.tick(start - kYieldTickUS, 0, true);
+      const auto tick = [&](uint64_t elapsed) {
+        return y.tick(start + elapsed, kYieldStartFrames + elapsed / kYieldTickUS,
+                      !defer_yield_for_interactive(true, true, grace(elapsed)));
+      };
+      rx.note(a, start, 24, 24);
+      CHECK(tick(0) == Action::Pause, "A starts interactive PM pause");
+      rx.note(b, start + 1400000, 24, 24);
+      CHECK(tick(1400000) == Action::None && tick(1499999) == Action::None &&
+            tick(1500000) == Action::Resume && y.why == sta_yield::Why::Visit && y.visiting(start + 1500000),
+            "B warmup cannot extend A's pause beyond 1500 ms");
+      constexpr auto after = 1500000 + sta_yield::kApBusyVisitUS;
+      CHECK(!y.visiting(start + after) && grace(after) && grace(2899999) && !grace(2900000),
+            "B keeps its independent grace across the AP visit");
     }
     {
       using namespace be201;
@@ -1540,30 +1628,32 @@ int main(int argc, char **argv) {
       bool busy = true, continuous = true;
       for (unsigned i = 0; i <= 400; ++i) {
         const uint64_t now = 200000 + i * be201::kYieldTickUS;
-        // Allow no usable frames during the first 25 ms. At this phase of
-        // the 60 Hz stream the remaining five ticks see 1+2+1+2+1 frames.
-        if (!cycle.paused && now - backlog.yield_resumed_us > be201::kFallbackRxDrainUS)
-          raw += 1 + i % 2;
+        // First tick drains a burst. The remaining five see 1+2+1+2+1 frames.
+        if (!cycle.paused)
+          raw += now - backlog.yield_resumed_us == be201::kYieldTickUS ? 20 : 1 + i % 2;
         const auto effective = backlog.sample(now, cycle.paused, raw,
             busy ? be201::kFallbackRxDrainUS : be201::kRxBacklogDrainUS);
         const bool rx_in = rx_input_watch.tick(now, effective);
+        if (i == 13) CHECK(raw == 20 && effective == 0, "first fallback tick drops all 20 backlog frames");
         if (i == 18) CHECK(!rx_in && effective == 7, "one short visit alone is below the input threshold");
         if (i == 32) CHECK(rx_in, "the second visit qualifies downlink input across the AWDL pause");
         busy = i < 40 || rx_in;
-        continuous &= busy;
+        if (i >= 32) continuous &= rx_in;
         cycle.max_pause_us = busy ? be201::kInputBurstUS : 4500000;
         cycle.visit_us = cycle.min_back_us = busy ? be201::kFallbackVisitUS : 500000;
         if (cycle.tick(now, (i + 1) * burst, true) == Action::Resume)
-          backlog.yield_resumed_us = now;
+          backlog.on_resume(now);
       }
       CHECK(continuous, "60 Hz downlink alone keeps every fallback visit interactive after TX stops");
       CHECK(cycle.pauses == 23, "fallback repeats 300/150 ms cycles for ten seconds");
       be201::RxBacklogFilter replies;
-      replies.yield_resumed_us = 100000;
+      replies.on_resume(100000);
       sta_yield::ApWatch background(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
       background.tick(100000, 0);
-      CHECK(!background.tick(125000, replies.sample(125000, false, 20, be201::kFallbackRxDrainUS)) &&
-            replies.rx_small_suppressed == 17, "single fallback reply burst contributes at most three frames");
+      CHECK(!background.tick(126000, replies.sample(126000, false, 20, be201::kFallbackRxDrainUS)) &&
+            replies.rx_small_suppressed == 20 &&
+            replies.sample(151000, false, 40, be201::kFallbackRxDrainUS) == 3,
+            "late first fallback tick is discarded and subsequent ticks are capped");
       auto fallback = y;
       CHECK(fallback.tick(499999, 2 * burst, true) == Action::None &&
             fallback.tick(500000, 3 * burst, true) == Action::Resume &&
@@ -2223,17 +2313,22 @@ int main(int argc, char **argv) {
       RxReorder sta_ro(deliver);
       sta_ro.open(3, 99, mld ? 64 : 32);
       std::deque<Deferred> pending{{true, rdata(3, 100, 101)}};
+      if (mld) {
+        be201::invalidate_deferred_baid(pending, 3, 0x7f000000, 24);
+        sta_ro.close(3);
+      }
+      pending.push_back({true, rdata(3, 100, 101)});  // nested poll during REMOVE_STA
       be201::invalidate_deferred_baid(pending, 3, 0x7f000000, 24);
-      sta_ro.close(3);
+      if (!mld) sta_ro.close(3);
       sta_ro.open(3, 100, 32);
-      const auto &old = pending.front();
-      if (!old.raw || !sta_ro.frame(wrap(f100), old.reorder_data, false, true, 999)) deliver(wrap(f100));
+      for (const auto &old : pending)
+        if (!old.raw || !sta_ro.frame(wrap(f100), old.reorder_data, false, true, 999)) deliver(wrap(f100));
       uint16_t head = 0, window = 0;
-      CHECK(!old.raw && delivered == 1 &&
+      CHECK(!pending.front().raw && !pending.back().raw && delivered == 2 &&
             sta_ro.session_state(3, head, window) && head == 100 && window == 32,
             mld ? "MLD STA deferred delivery preserves reused BAID" : "legacy STA deferred delivery preserves reused BAID");
       CHECK(sta_ro.frame(wrap(f100), rdata(3, 100, 101), false, true, 1000) &&
-            sta_ro.session_state(3, head, window) && head == 101 && delivered == 2,
+            sta_ro.session_state(3, head, window) && head == 101 && delivered == 3,
             "new STA agreement still accepts the first sequence number");
       sta_ro.close(3);
     }
