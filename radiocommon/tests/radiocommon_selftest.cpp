@@ -14,9 +14,67 @@
 #include "rx_ba_reorder.h"
 #include "rx_reorder.h"
 #include "sta_input.h"
+#include "sta_yield.h"
 #include "wifi_scan_policy.h"
 
 namespace {
+
+void test_sta_yield_dual_counters() {
+  using sta_yield::Action;
+  const auto start = [](uint64_t pause, uint64_t visit) {
+    sta_yield::Controller y;
+    y.fresh_start_after_resume = true;
+    y.busy_frames = 24;
+    y.idle_us = 1500000;
+    y.max_pause_us = pause;
+    y.visit_us = y.min_back_us = visit;
+    assert(y.tick(0, 0, 0, true) == Action::None);
+    assert(y.tick(0, 24, 12, true) == Action::Pause);
+    return y;
+  };
+
+  auto y = start(4500000, 500000);
+  // Sustained traffic, then 30 keepalive-only 400 B frames in the last 400 ms.
+  for (unsigned i = 1; i <= 41; ++i)
+    assert(y.tick(i * 100000, 24 + 4 * i, 12 + 4 * i, true) == Action::None);
+  for (unsigned i = 1; i <= 30; ++i)
+    assert(y.tick(4100000 + i * 12500, 188, 176 + i, true) == Action::None);
+  assert(y.tick(4500000, 188, 206, true) == Action::Resume && y.why == sta_yield::Why::Visit);
+  auto sustained = y;
+  for (uint64_t t = 4600000; t <= 6100000; t += 100000)
+    assert(y.tick(t, 188, 206, true) == Action::None);
+  assert(sustained.tick(4999999, 212, 218, true) == Action::None);
+  assert(sustained.tick(5000000, 212, 218, true) == Action::Pause);
+
+  auto fallback = start(600000, 100000);
+  assert(fallback.tick(600000, 24, 12, true) == Action::Resume);
+  assert(fallback.visiting(699999) && !fallback.visiting(700000));
+  assert(fallback.tick(700000, 24, 12, true) == Action::None);
+  assert(fallback.tick(750000, 48, 24, true) == Action::Pause);
+  fallback.refused(750000);
+  assert(fallback.tick(850000, 48, 24, true) == Action::None);
+  assert(fallback.tick(900000, 72, 36, true) == Action::Pause);
+  fallback.resumed(900000);
+  assert(fallback.tick(1000000, 72, 36, true) == Action::None);
+  assert(fallback.tick(1100000, 96, 0, true) == Action::None); // keep counter reset
+  assert(fallback.tick(1200000, 0, 1, true) == Action::None);  // start counter reset
+  assert(fallback.tick(1, 24, 12, true) == Action::None);
+  assert(fallback.tick(2, 48, 24, true) == Action::Pause);
+
+  sta_yield::Controller legacy;
+  legacy.min_back_us = 100000;
+  legacy.idle_us = 200000;
+  assert(!legacy.fresh_start_after_resume);
+  assert(legacy.tick(1, 0, true) == Action::None);
+  assert(legacy.tick(100001, 8, true) == Action::Pause);
+  legacy.refused(100001);
+  assert(!legacy.pauses && legacy.tick(200001, 8, true) == Action::Pause);
+  legacy.resumed(250001);
+  assert(legacy.paused_us == 50000 && legacy.tick(350001, 8, true) == Action::Pause);
+  legacy.resumed(350001);
+  assert(legacy.tick(10, 8, true) == Action::None && !legacy.since);
+  assert(legacy.tick(20, 16, true) == Action::Pause);
+}
 
 void test_sta_input() {
   uint8_t f[257]{};
@@ -421,6 +479,7 @@ void test_rx_ba_reorder_window_shift_and_invariants() {
 } // namespace
 
 int main() {
+  test_sta_yield_dual_counters();
   test_sta_input();
   test_reorder_session_state();
   test_rx_ba_reorder_window_shift_and_invariants();
@@ -429,6 +488,6 @@ int main() {
   test_radio_json_commands();
   test_dma_runs_allocator();
   test_proxy_instance_selection();
-  std::printf("PASS: radiocommon_selftest (RxReorder + RxBaReorder + NPP-Radio v1 JSON events/commands + DmaRuns + Wi-Fi scan policy + RegProxy instance selection)\n");
+  std::printf("PASS: radiocommon_selftest (STA yield + RxReorder + RxBaReorder + NPP-Radio v1 JSON events/commands + DmaRuns + Wi-Fi scan policy + RegProxy instance selection)\n");
   return 0;
 }
