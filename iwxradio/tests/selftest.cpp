@@ -1391,6 +1391,39 @@ int main(int argc, char **argv) {
     }
     {
       using namespace be201;
+      const uint8_t peer[6] = {2, 1}, other[6] = {2, 2};
+      PeerYieldStarter starter;
+      RxBulkTrack rx;
+      ActivePeerTracker tracker;
+      auto note = [&](uint64_t elapsed_us, size_t len, bool expected) {
+        const uint64_t now = 100000 + elapsed_us;  // Timestamp zero means unset.
+        const unsigned weight = bulk_frame_weight(true, len);
+        starter.note(peer, now, yield_start_weight(true, true, false, len));
+        rx.note(peer, now, kBulkBurstFrames, weight);
+        tracker.note(peer, now, true, weight);
+        const auto *active = tracker.active(now);
+        const auto *owner = select_active_xfer_peer(true, true, other, true, now, 0, tracker, now);
+        if (!expected) return !starter.count() && !rx.live_for(peer, now) && !active && !owner;
+        return starter.count() == 24 && rx.live_for(peer, now) && active &&
+               !std::memcmp(active, peer, 6) && owner == active;
+      };
+      CHECK(note(0, 1100, false), "handshake alone does not qualify");
+      for (unsigned i = 0; i < 6; ++i)
+        CHECK(note(995000 + i * 800, 1480, false), "first six MTUs stay below threshold");
+      for (unsigned i = 0; i < 6; ++i)
+        CHECK(note(1000000 + i * 1000, 1480, i == 5),
+              "twelve MTUs across 1 s qualify together after the handshake expires");
+
+      starter.reset();
+      rx.reset();
+      tracker.reset();
+      for (unsigned i = 0; i < 50; ++i)
+        CHECK(note(i * 100000, 1100, false), "ten frames per second never qualify");
+      for (unsigned i = 0; i < 12; ++i)
+        CHECK(note(i * 1000, 1480, i == 11), "rollback counts only the new burst");
+    }
+    {
+      using namespace be201;
       using sta_yield::Action;
       const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
       constexpr uint64_t start = 100000;  // relative time zero (timestamp 0 means unset)
