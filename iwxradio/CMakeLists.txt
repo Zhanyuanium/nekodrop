@@ -18,13 +18,13 @@ else()
   set(IWX_OPTS /W3 /EHsc /wd4005)
 endif()
 
-add_executable(winawdl_radio
-  src/radio_main.cpp src/iwx.cpp src/iwx_sta.cpp src/iwx_scan.cpp src/fw.cpp)
+set(IWX_DEVICE_SOURCES src/iwx.cpp src/iwx_sta.cpp src/iwx_scan.cpp src/fw.cpp)
+add_executable(winawdl_radio src/radio_main.cpp ${IWX_DEVICE_SOURCES})
 target_compile_definitions(winawdl_radio PRIVATE ${IWX_DEFS})
 target_compile_options(winawdl_radio PRIVATE ${IWX_OPTS})
 target_link_libraries(winawdl_radio PRIVATE radiocommon_sta winmm advapi32)
 
-add_executable(iwx_selftest tests/selftest.cpp src/fw.cpp)
+add_executable(iwx_selftest tests/selftest.cpp ${IWX_DEVICE_SOURCES})
 target_compile_definitions(iwx_selftest PRIVATE ${IWX_DEFS})
 target_compile_options(iwx_selftest PRIVATE ${IWX_OPTS})
-target_link_libraries(iwx_selftest PRIVATE radiocommon_sta)
+target_link_libraries(iwx_selftest PRIVATE radiocommon_sta winmm advapi32)

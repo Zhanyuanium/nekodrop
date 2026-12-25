@@ -39,9 +39,9 @@ constexpr bool should_defer_rx(unsigned cmd_depth, bool delivering, bool queue_n
   return cmd_depth || (!delivering && queue_nonempty);
 }
 
-inline bool is_retired_tx_sa(bool has_retired, const uint8_t retired_sa[6],
-                             const uint8_t *frame, size_t len) {
-  return has_retired && len >= 16u && std::memcmp(frame + 10, retired_sa, 6) == 0;
+inline bool is_stale_tx_sa(bool rotated, const uint8_t active_sa[6],
+                           const uint8_t *frame, size_t len) {
+  return rotated && len >= 16u && std::memcmp(frame + 10, active_sa, 6) != 0;
 }
 
 constexpr bool route_via_agg(bool be201_tx, bool to_peer, bool agreed, bool agg_ready,
@@ -175,7 +175,13 @@ class RxBulkTrack {
     bool used = false;
     uint8_t mac[6]{};
     uint64_t last_us = 0, window_us = 0, live_us = 0, warmup_start_us = 0;
+    uint32_t warmup_ba_gen = 0;
     unsigned frames = 0;
+
+    void clear_warmup() {
+      warmup_start_us = 0;
+      warmup_ba_gen = 0;
+    }
   } entries[4]{};
 
 public:
@@ -183,13 +189,16 @@ public:
 
   void on_rx_ba_closed(const uint8_t peer[6]) {
     for (auto &e : entries)
-      if (e.used && !std::memcmp(e.mac, peer, 6)) e.warmup_start_us = 0;
+      if (e.used && !std::memcmp(e.mac, peer, 6)) e.clear_warmup();
   }
 
   void note(const uint8_t peer[6], uint64_t now, unsigned threshold = kBulkBurstFrames, unsigned weight = 1u) {
     if (!weight) return;
     auto &e = peer_slot(entries, peer);
-    if (now < e.last_us) e.window_us = e.live_us = e.warmup_start_us = 0;
+    if (now < e.last_us) {
+      e.window_us = e.live_us = 0;
+      e.clear_warmup();
+    }
     e.last_us = now;
     if (peer_live(e.live_us, now)) {
       e.live_us = now;
@@ -209,16 +218,19 @@ public:
       if (e.used && peer_live(e.live_us, now) && has_ba(e.mac)) return true;
     return false;
   }
-  template<class HasBa>
-  bool any_ba_grace(uint64_t now, bool paused, HasBa has_ba, uint64_t grace_us) {
+  template<class GetBaGen>
+  bool any_ba_grace(uint64_t now, bool paused, GetBaGen ba_gen, uint64_t grace_us) {
     bool grace = false;
     for (auto &e : entries) {
       if (!e.used) continue;
       const bool live = peer_live(e.live_us, now);
-      if (!has_ba(e.mac) || (!live && !paused))
-        e.warmup_start_us = 0;
-      else if (live && !e.warmup_start_us)
+      const uint32_t gen = ba_gen(e.mac);
+      // A replacement can close and reopen the last TID between two ticks.
+      if (!gen || gen != e.warmup_ba_gen || (!live && !paused)) e.clear_warmup();
+      if (gen && live && !e.warmup_start_us) {
         e.warmup_start_us = now;
+        e.warmup_ba_gen = gen;
+      }
       if (within_us(now, e.warmup_start_us, grace_us)) grace = true;
     }
     return grace;
@@ -301,8 +313,27 @@ struct RxBaSnapshot {
   uint8_t lost_tids(uint8_t live) const { return static_cast<uint8_t>(original & ~live); }
 };
 
+// All open TIDs on a peer share one logical RX BA session.
+template<class Peer>
+void open_rx_ba_tid(Peer &p, unsigned tid, uint32_t &seq) {
+  const bool was_empty = p.valid == 0;
+  if (was_empty || !p.rx_ba_gen) {
+    if (++seq == 0) ++seq;
+    p.rx_ba_gen = seq;
+  }
+  p.valid |= static_cast<uint8_t>(1u << tid);
+}
+
+template<class Peer>
+void close_rx_ba_tid(Peer &p, unsigned tid) {
+  p.valid &= static_cast<uint8_t>(~(1u << tid));
+  if (!p.valid) p.rx_ba_gen = 0;
+}
+
 template<class Peer>
 void restore_rx_ba_identity(Peer &p, const Peer &saved, unsigned t, uint32_t baid) {
+  p.valid |= static_cast<uint8_t>(1u << t);
+  p.rx_ba_gen = saved.rx_ba_gen;
   p.baid[t] = baid;
   p.token[t] = saved.token[t];
   p.ssn[t] = saved.ssn[t];
@@ -315,6 +346,11 @@ unsigned invalidate_deferred_baid(Queue &deferred, uint32_t baid, uint32_t mask,
   for (auto &d : deferred) {
     if (d.raw && ((d.reorder_data & mask) >> shift) == baid) {
       d.raw = false;
+      ++n;
+    }
+    if (d.release && !d.cancelled && d.release_baid == baid) {
+      d.release = false;
+      d.cancelled = true;
       ++n;
     }
   }
