@@ -452,6 +452,8 @@ private:
   bool bz_agg_queue_drop();
   void bz_recount_ba_tids();
   int bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t window, uint32_t &baid);
+  void open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window,
+                       uint64_t timeout_us = RxReorder::kStaTimeoutUs);
   void close_rx_reorder(uint32_t baid);
   void retire_deferred_rx_baid(uint32_t baid);
   int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
