@@ -182,7 +182,7 @@ class PeerYieldStarter {
     bool used = false;
     uint8_t mac[6]{};
     uint64_t last_us = 0;
-    SlidingWeightWindow win;
+    SlidingWeightWindow win[2];  // RX, TX
   } entries[4]{};
   uint64_t floor_us = 0, total_start = 0;
 
@@ -190,15 +190,19 @@ public:
   void reset() { *this = {}; }
   void reset_window(uint64_t now) {
     floor_us = now;
-    for (auto &e : entries) e.win.reset();
+    for (auto &e : entries) {
+      e.win[0].reset();
+      e.win[1].reset();
+    }
   }
-  uint64_t note(const uint8_t peer[6], uint64_t now, unsigned w,
-                uint64_t window_us = 1000000, unsigned threshold = kBulkBurstFrames) {
+  uint64_t note(const uint8_t peer[6], uint64_t now, bool tx, unsigned w,
+                uint64_t window_us = 1000000ull, unsigned threshold = kBulkBurstFrames) {
     if (!w) return total_start;
     auto &e = peer_slot(entries, peer);
-    e.win.prune(now, window_us, floor_us);
-    const unsigned prev = e.win.total;
-    const unsigned cur = e.win.add(now, w, window_us, floor_us);
+    auto &win = e.win[tx ? 1u : 0u];
+    win.prune(now, window_us, floor_us);
+    const unsigned prev = win.total;
+    const unsigned cur = win.add(now, w, window_us, floor_us);
     e.last_us = now;
     if (cur >= threshold) total_start += prev < threshold ? cur : w;
     return total_start;
@@ -283,7 +287,7 @@ struct ActivePeerTracker {
     bool used = false;
     uint8_t mac[6]{};
     uint64_t last_us = 0;
-    SlidingWeightWindow win;
+    SlidingWeightWindow win[2];  // RX or legacy combined, BE201 TX
   } bursts[4]{};
   uint8_t active_peer[6]{};
   uint64_t active_us = 0;
@@ -292,7 +296,7 @@ struct ActivePeerTracker {
   const uint8_t *active(uint64_t now) const {
     return peer_live(active_us, now) ? active_peer : nullptr;
   }
-  bool note(const uint8_t peer[6], uint64_t now, bool be201_tx, unsigned weight) {
+  bool note(const uint8_t peer[6], uint64_t now, bool be201_tx, bool tx, unsigned weight) {
     if (now < active_us) reset();
     if (!weight) return active(now) && !std::memcmp(active_peer, peer, 6);
     // Legacy cards can refresh the previous owner with a single data frame.
@@ -303,10 +307,12 @@ struct ActivePeerTracker {
     auto &b = peer_slot(bursts, peer);
     b.last_us = now;
     const uint64_t window_us = be201_tx ? 1000000ull : 500000ull;
-    if (b.win.add(now, weight, window_us) < bulk_burst_threshold(be201_tx) || active(now)) return false;
+    auto &win = b.win[be201_tx && tx ? 1u : 0u];
+    if (win.add(now, weight, window_us) < bulk_burst_threshold(be201_tx) || active(now)) return false;
     std::memcpy(active_peer, peer, 6);
     active_us = now;
-    b.win.reset();
+    b.win[0].reset();
+    b.win[1].reset();
     return true;
   }
 };
