@@ -13,9 +13,71 @@
 #include "radiocommon/radio_json.h"
 #include "rx_ba_reorder.h"
 #include "rx_reorder.h"
+#include "sta_input.h"
 #include "wifi_scan_policy.h"
 
 namespace {
+
+void test_sta_input() {
+  uint8_t f[257]{};
+  auto *ip = f + 14;
+  auto check = [&](size_t n, bool expected) {
+    assert(sta_input::small_eth_data(f, n) == expected);
+    if (n >= 14)
+      assert(sta_input::small_ip_data(f, (f[12] << 8) | f[13], ip, n - 14) == expected);
+  };
+  f[12] = 8;
+  ip[0] = 0x45;
+  ip[3] = 41;
+  ip[9] = 6;
+  ip[32] = 0x50;
+  for (size_t n = 0; n < 55; ++n) check(n, false);
+  check(55, true);
+  check(256, true);
+  check(257, false);
+  f[0] = 1;
+  check(55, false);
+  f[0] = 0;
+  ip[3] = 40;
+  check(60, false); // padded ACK
+  ip[3] = 41;
+  ip[32] = 0x40;
+  check(55, false);
+  ip[32] = 0x60;
+  check(55, false);
+  ip[32] = 0x50;
+  ip[6] = 0x20;
+  check(55, false);
+  ip[6] = 0;
+  ip[7] = 1;
+  check(55, false);
+  ip[7] = 0;
+  ip[0] = 0x44;
+  check(55, false);
+
+  std::memset(ip, 0, 49);
+  f[12] = 0x86;
+  f[13] = 0xdd;
+  ip[0] = 0x60;
+  ip[6] = 17;
+  auto *udp = ip + 40;
+  ip[5] = udp[5] = 9;
+  check(63, true);
+  check(62, false);
+  for (int port : {0, 2}) {
+    udp[port] = 0x14;
+    udp[port + 1] = 0xe9; // mDNS, including QU replies
+    check(63, false);
+    udp[port] = udp[port + 1] = 0;
+  }
+  udp[5] = 8;
+  check(63, false);
+  ip[5] = 8;
+  check(63, false);
+  ip[5] = udp[5] = 9;
+  ip[6] = 44;
+  check(63, false);
+}
 
 void test_reorder_session_state() {
   unsigned delivered = 0;
@@ -359,6 +421,7 @@ void test_rx_ba_reorder_window_shift_and_invariants() {
 } // namespace
 
 int main() {
+  test_sta_input();
   test_reorder_session_state();
   test_rx_ba_reorder_window_shift_and_invariants();
   test_wifi_scan_policy();

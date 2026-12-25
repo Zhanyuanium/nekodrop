@@ -1430,7 +1430,7 @@ bool IwxDevice::stop() {
   _sta_agg_queue_enabled = _sta_agg_active = _sta_shared_binding = _sta_assoc = _sta_tlc = false;
   _sta_session_prot = _sta_mfp = false;
   _same_chan_probe = false;
-  _awdl_transfer_active = false;
+  _sta_visiting = _awdl_transfer_active = false;
   _ll_sta_on = _ll_awdl_on = _ll_unsupported = false;
   _use_mld = false;
   _ba_station = _agg_queue_enabled = _agg_active = false;

@@ -650,25 +650,26 @@ int main(int argc, char **argv) {
       {
         using be201::Priority;
         bool correct = true;
-        for (unsigned state = 0; state < 128; ++state) {
+        for (unsigned state = 0; state < 256; ++state) {
           const bool txagg = (state & 1) != 0, associated = (state & 2) != 0;
           const bool sta_mac = (state & 4) != 0, shared = (state & 8) != 0;
           const bool awdl_mac = (state & 16) != 0, transfer = (state & 32) != 0;
-          const bool paused = (state & 64) != 0;
+          const bool paused = (state & 64) != 0, visiting = (state & 128) != 0;
           const auto target = be201::low_latency_target(txagg, associated, sta_mac, shared,
-                                                        awdl_mac, transfer, paused);
+                                                        awdl_mac, transfer, paused, visiting);
           // Only BE201 with an associated, separate STA binding competes.
           // Index by listener present, transfer active and PM yield.
           constexpr Priority competing[] = {
               Priority::Station, Priority::Station, Priority::Station, Priority::Awdl,
               Priority::Station, Priority::Awdl, Priority::Station, Priority::Awdl};
-          const auto expected = (state & 15) == 7 ? competing[state >> 4] : Priority::None;
+          const auto expected = (state & 15) != 7 ? Priority::None
+                              : visiting && !paused ? Priority::Station : competing[(state >> 4) & 7];
           if (target != expected) {
             std::printf("FAIL low-latency state %u\n", state);
             correct = false;
           }
         }
-        CHECK(correct, "BE201 MLD quota targets across all 128 binding, transfer and PM states");
+        CHECK(correct, "BE201 MLD quota targets across all 256 binding, transfer, PM and visit states");
       }
       CHECK(be201::probe_direct(4, true, false, false) && !be201::probe_direct(3, true, false, false) &&
             !be201::probe_direct(4, false, false, false) && !be201::probe_direct(4, true, true, false) &&
@@ -1192,28 +1193,95 @@ int main(int argc, char **argv) {
       CHECK(iwx_input::small_data(packet, 70), "small IPv6 UDP data counts");
       packet[56] = 0x14; packet[57] = 0xe9;
       CHECK(!iwx_input::small_data(packet, 70), "unicast mDNS ignored");
-      sta_yield::ApWatch input(iwx_input::kFrames, sta_yield::kClickWindowUS, sta_yield::kClickHoldUS);
+      auto interactive = [](uint64_t tx, uint64_t rx) {
+        sta_yield::ApWatch up(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
+        auto down = up;
+        up.tick(100000, 0);
+        down.tick(100000, 0);
+        const bool tx_in = up.tick(600000, tx);
+        const bool rx_in = down.tick(600000, rx);
+        return tx_in || rx_in;
+      };
+      CHECK(!interactive(4, 4), "background TX and RX do not add up to BE201 input");
+      CHECK(!interactive(7, 7), "each direction needs eight small frames");
+      CHECK(interactive(8, 0), "eight uplink frames alone trigger BE201 input");
+      CHECK(interactive(0, 8), "eight downlink frames alone trigger BE201 input");
+      sta_yield::ApWatch input(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
       n = 0;
       input.tick(t, n);
-      for (int i = 0; i < 6; ++i, t += 50000) busy = input.tick(t, ++n);
+      for (int i = 0; i < 8; ++i, t += 50000) busy = input.tick(t, ++n);
       CHECK(busy, "small interactive packets reclaim BE201 airtime");
-      for (int i = 0; i < 70; ++i, t += 50000) busy = input.tick(t, n);
-      CHECK(!busy, "BE201 returns to long bursts after input stops");
+      CHECK(input.tick(t + 2800000, n) && !input.tick(t + 3000000, n),
+            "one-way input bridges short gaps then releases the AP");
     }
     {
+      using sta_yield::Action;
+      CHECK(!be201::counts_for_bulk(true, 999) && be201::counts_for_bulk(true, 1000) &&
+            be201::bulk_burst_threshold(true) == 48 && be201::kYieldStartFrames == 48 &&
+            !be201::counts_for_bulk(false, 299) && be201::counts_for_bulk(false, 300) &&
+            be201::bulk_burst_threshold(false) == 8, "bulk thresholds isolate BE201 TX aggregation");
+      CHECK(be201::yield_count(false, true, false, true, 60) == 4 &&
+            be201::yield_count(false, true, true, false, 60) == 1 &&
+            be201::yield_count(false, false, false, true, 60) == 1 &&
+            sta_yield::Controller{}.busy_frames == 8, "other cards retain original PM weights and threshold");
       sta_yield::Controller y;
+      y.busy_frames = be201::kYieldStartFrames;
+      y.idle_us = 1500000;
+      uint64_t frames = 0, t = 100000;
+      auto tick = [&](bool eligible = true) {
+        t += be201::kYieldTickUS;
+        return y.tick(t, frames, eligible);
+      };
+      tick();
+      for (unsigned i = 0; i < 75; ++i)
+        frames += be201::yield_count(true, true, false, true, i < 2 ? 80 : 999);
+      CHECK(!frames && tick() == Action::None, "discovery and small TLS frames never start PM yield");
+      for (unsigned i = 0; i < 47; ++i)
+        frames += be201::yield_count(true, true, false, i % 2 == 0, 1000);
+      CHECK(tick() == Action::None, "47 large frames fall short of a BE201 transfer");
+      frames += be201::yield_count(true, true, false, false, 1000);
+      CHECK(tick() == Action::Pause, "48 large frames in either direction start PM yield");
+      frames += be201::yield_count(true, true, true, true, 60);
+      CHECK(frames == 49 && y.tick(t + y.idle_us, frames, true) == Action::Resume &&
+            y.why == sta_yield::Why::Idle, "a single TX cannot prolong a quiet pause");
+    }
+    {
+      using sta_yield::Action;
+      sta_yield::Controller y;
+      y.busy_frames = be201::kYieldStartFrames;
       y.max_pause_us = be201::kInputBurstUS;
       y.min_back_us = y.visit_us = sta_yield::kApBusyVisitUS;
-      y.idle_us = 1500000;
       y.tick(100000, 0, true);
-      CHECK(y.tick(200000, 10, true) == sta_yield::Action::Pause, "BE201 transfer starts");
-      bool uninterrupted = true;
-      for (unsigned i = 1; i < 15; ++i)
-        uninterrupted &= y.tick(200000 + i * 100000, 10 + i * 10, true) == sta_yield::Action::None;
-      CHECK(uninterrupted && y.tick(1700000, 160, true) == sta_yield::Action::Resume &&
-            y.visiting(1799999) && !y.visiting(1800000) &&
-            y.tick(1800000, 170, true) == sta_yield::Action::Pause,
-            "BE201 interactive traffic allows 1.5 s of AWDL then a 100 ms AP visit");
+      constexpr auto burst = be201::kYieldStartFrames;
+      CHECK(y.tick(200000, burst, true) == Action::Pause, "BE201 transfer starts");
+      auto quiet = y;
+      quiet.max_pause_us = 4500000;
+      quiet.visit_us = quiet.min_back_us = 500000;
+      quiet.idle_us = 1500000;
+      for (unsigned i = 1; i < 180; ++i)
+        quiet.tick(200000 + i * be201::kYieldTickUS, burst + i, true);
+      CHECK(quiet.pauses == 1 && quiet.tick(4700000, burst + 180, true) == Action::Resume &&
+            quiet.visiting(5199999) && !quiet.visiting(5200000),
+            "quiet BE201 retains 4.5 s AWDL bursts and 500 ms AP visits");
+      auto fallback = y;
+      CHECK(fallback.tick(799999, 2 * burst, true) == Action::None &&
+            fallback.tick(800000, 3 * burst, true) == Action::Resume &&
+            fallback.visiting(899999) && !fallback.visiting(900000) &&
+            fallback.tick(900000, 4 * burst, true) == Action::Pause,
+            "BE201 without dynamic quota gets 600 ms bursts and 100 ms visits");
+      CHECK(!be201::defer_yield_for_interactive(false, true, false) &&
+            !be201::defer_yield_for_interactive(true, false, false) &&
+            !be201::defer_yield_for_interactive(true, true, true),
+            "quiet AP, BA warmup and non-c107 keep PM yield");
+      sta_yield::ApWatch input(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
+      input.tick(200000, 0);
+      const bool down = input.tick(300000, 8);
+      CHECK(y.tick(300000, 2 * burst, !be201::defer_yield_for_interactive(true, down, false)) == Action::Resume &&
+            !y.paused && !y.visiting(300000), "downlink alone resumes c107 into dynamic sharing");
+      sta_yield::ApWatch download;
+      download.tick(100000, 0);
+      CHECK(!download.tick(200000, 65535) && download.tick(300000, 65536),
+            "unicast download reclaims airtime without small packets");
     }
     {
       awdl::AddbaRequest r{};

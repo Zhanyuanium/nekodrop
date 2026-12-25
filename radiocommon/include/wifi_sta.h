@@ -123,6 +123,7 @@ public:
   /* Bytes of those packets, for the router's traffic class (--coex-plan). */
   uint64_t rx_bytes() const { return _rx_bytes; }
   uint64_t tx_bytes() const { return _tx_bytes; }
+  uint64_t rx_small_data_frames() const { return _rx_small_data_frames; }
   uint64_t rx_unicast_bytes() const { return _rx_unicast_bytes; }
   uint64_t tx_unicast_bytes() const { return _tx_unicast_bytes; }
   /* Unicast only: Windows' multicast (mDNS, SSDP, LLMNR) never gets answers. */
@@ -287,6 +288,7 @@ private:
   bool transmit_qos_agg(const uint8_t *da, uint16_t ethertype, const uint8_t *payload, size_t len, bool protect, bool kick);
   uint16_t _mgmt_seq = 0, _qos_seq = 0;
   uint64_t _rx_packets = 0, _tx_packets = 0, _tx_unicast = 0, _rx_bytes = 0, _tx_bytes = 0;
+  uint64_t _rx_small_data_frames = 0;
   uint64_t _rx_unicast_bytes = 0, _tx_unicast_bytes = 0;
   uint64_t _tx_offered = 0;
   RxStats _rx;

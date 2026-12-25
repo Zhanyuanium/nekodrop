@@ -16,9 +16,37 @@ constexpr uint32_t station_timeout_us(bool be201_card) {
   return be201_card ? 250000u : 50000u;
 }
 
-// At a 100 ms scheduling tick the generic interactive policy would
-// alternate one tick of data with one tick back on the AP.
-constexpr uint64_t kInputBurstUS = 1500000;
+// Discovery TLS bursts must not take the firmware quota from the AP.
+constexpr unsigned kBulkBurstFrames = 48u;
+constexpr size_t kBulkMinFrameBytes = 1000u;
+constexpr uint64_t kYieldStartFrames = 48;
+constexpr size_t kYieldMinFrameBytes = 300;
+constexpr uint64_t kYieldTickUS = 25000;
+constexpr uint64_t kInteractiveHoldUS = 3000000;
+constexpr uint64_t kInputBurstFrames = 8;
+constexpr uint64_t kInputBurstUS = 600000;
+
+constexpr bool counts_for_bulk(bool be201_tx, size_t len) {
+  return len >= (be201_tx ? kBulkMinFrameBytes : 300u);
+}
+constexpr unsigned bulk_burst_threshold(bool be201_tx) {
+  return be201_tx ? kBulkBurstFrames : 8u;
+}
+constexpr uint64_t yield_frame_weight(bool be201_card, bool pm_yield, bool paused, bool tx, size_t len) {
+  if (!be201_card) return tx && pm_yield ? 4 : 1;
+  return paused || len >= kYieldMinFrameBytes ? 1 : 0;
+}
+
+// Require bulk-sized frames to start a pause. During a transfer even
+// short replies count towards liveness, but only once per frame.
+constexpr uint64_t yield_count(bool be201_card, bool pm_yield, bool paused, bool tx, size_t len) {
+  if (be201_card && !paused && len < kBulkMinFrameBytes) return 0;
+  return yield_frame_weight(be201_card, pm_yield, paused, tx, len);
+}
+constexpr bool defer_yield_for_interactive(bool be201_tx, bool ap_busy, bool ba_grace) {
+  return be201_tx && ap_busy && !ba_grace;
+}
+
 constexpr uint64_t kPeerHoldUS = 1800000;
 constexpr bool peer_live(uint64_t last, uint64_t now) {
   return last && now >= last && now - last < kPeerHoldUS;
@@ -26,8 +54,9 @@ constexpr bool peer_live(uint64_t last, uint64_t now) {
 
 // PM yield leaves MAC 1's link active, so it still competes for airtime.
 constexpr Priority low_latency_target(bool txagg, bool associated, bool sta_mac, bool shared,
-                                      bool awdl_mac, bool transfer, bool paused) {
+                                      bool awdl_mac, bool transfer, bool paused, bool visiting_sta = false) {
   if (!txagg || !associated || !sta_mac || shared) return Priority::None;
+  if (visiting_sta && !paused) return Priority::Station;
   return awdl_mac && (transfer || paused) ? Priority::Awdl : Priority::Station;
 }
 
