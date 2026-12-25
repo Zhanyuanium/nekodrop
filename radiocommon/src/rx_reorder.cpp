@@ -16,7 +16,7 @@ bool sn_less_in(uint16_t a, uint16_t b, uint16_t size) {
 
 } // namespace
 
-void RxReorder::open(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us) {
+void RxReorder::open(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us, bool restored) {
   if (baid >= kMaxBaid) return;
   if (_busy) {
     Op op{Op::Open, {}};
@@ -24,11 +24,12 @@ void RxReorder::open(unsigned baid, uint16_t ssn, uint16_t window, uint64_t time
     op.nssn = ssn;
     op.window = window;
     op.timeout_us = timeout_us;
+    op.restored = restored;
     _pending.push_back(std::move(op));
     return;
   }
   _busy = true;
-  open_now(baid, ssn, window, timeout_us);
+  open_now(baid, ssn, window, timeout_us, restored);
   _busy = false;
   drain();
 }
@@ -47,9 +48,10 @@ void RxReorder::close(unsigned baid) {
   drain();
 }
 
-void RxReorder::open_now(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us) {
+void RxReorder::open_now(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us, bool restored) {
   close_now(baid);
   auto b = std::make_unique<Buffer>();
+  b->valid = restored; // A resumed window already has a trusted head SN.
   b->head_sn = ssn & 0xfff;
   b->size = window ? (window > 1024 ? 1024 : window) : 64;
   b->timeout_us = timeout_us ? timeout_us : kTimeoutUs;
@@ -138,7 +140,7 @@ void RxReorder::drain() {
     } else if (op.kind == Op::Release) {
       release_now(op.baid, op.nssn);
     } else if (op.kind == Op::Open) {
-      open_now(op.baid, op.nssn, op.window, op.timeout_us);
+      open_now(op.baid, op.nssn, op.window, op.timeout_us, op.restored);
     } else if (op.kind == Op::Close) {
       close_now(op.baid);
     } else {
