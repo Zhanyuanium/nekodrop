@@ -51,6 +51,7 @@ struct Deferred {
   bool release = false, cancelled = false;
   uint8_t release_baid = 0;
   uint16_t release_nssn = 0;
+  uint64_t seq = 0;
 };
 
 #define EXPECT_SIZE(type, n)                                                            \
@@ -2831,6 +2832,42 @@ void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
     CHECK(delivered == std::vector<uint16_t>({110, 99, 100, 101, 102, 103, 104, 105}) &&
           ro.session_state(3, head, window) && head == 106 && !ro.stats().dropped_old,
           "replacement AWDL session delivers SN 99 through 105 in order without drops");
+
+    dev->close_rx_reorder(3);
+    delivered.clear();
+    // Model one command poll. RX on either side of the reply shares the same queue.
+    dev->_cmd_slots.resize(1);
+    auto &slot = dev->_cmd_slots.front();
+    slot.pending = slot.want_resp = true;
+    dev->_cmd_depth = 1;
+    receive(110, 109);
+    send_release(*dev, bar, 120);
+    std::vector<uint8_t> reply(sizeof(iwx_rx_packet) + sizeof(uint32_t));
+    auto *pkt = reinterpret_cast<iwx_rx_packet *>(reply.data());
+    pkt->len_n_flags = htole32(sizeof(pkt->hdr) + sizeof(uint32_t));
+    pkt->hdr.qid = IWX_DQA_CMD_QUEUE;
+    pkt->hdr.group_id = IWX_DATA_PATH_GROUP;
+    pkt->hdr.cmd = IWX_RX_BAID_ALLOCATION_CONFIG_CMD;
+    pkt->data[0] = 3;
+    dev->handle_packet(reply.data(), reply.size());
+    receive(100, 99);
+    send_release(*dev, bar, 101);
+    dev->_cmd_depth = 0;
+    std::vector<uint8_t> response;
+    CHECK(!slot.pending && !dev->take_cmd_response(slot, &response) && response == reply &&
+          pending.size() == 4 && pending[1].seq == dev->_last_cmd_rx_seq &&
+          pending[2].seq > dev->_last_cmd_rx_seq, "ADD captures the RX boundary before poll returns");
+    dev->open_rx_reorder(3, 99, 64, RxReorder::kAwdlTimeoutUs, false, dev->_last_cmd_rx_seq);
+    CHECK(pending.size() == 4 && !pending[0].raw && !pending[0].cancelled && pending[1].cancelled &&
+          !pending[1].release && pending[2].raw && pending[3].release && !pending[3].cancelled,
+          "only the pre-ADD MPDU and release are retired");
+    const auto before = ro.stats();
+    dev->deliver_deferred();
+    CHECK(pending.empty() && delivered == std::vector<uint16_t>({110, 100}) &&
+          ro.stats().held == before.held + 1 && ro.stats().released == before.released + 1 &&
+          ro.stats().notifications == before.notifications + 1 &&
+          ro.session_state(3, head, window) && head == 101,
+          "post-ADD release delivers buffered SN 100 and advances the new head to 101");
   }
 }
 
@@ -2840,11 +2877,11 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
   dev->set_rx_handler([&](const RxFrame &f) {
     delivered.push_back(f.len >= 24 ? (f.data[22] | (f.data[23] << 8)) >> 4 : 0xffff);
   });
-  const auto receive = [&](uint16_t sn, uint16_t nssn) {
+  const auto receive = [&](uint16_t sn, uint16_t nssn, uint32_t flags = 0) {
     auto frame = mpdu;
     frame[22] = static_cast<uint8_t>(sn << 4);
     frame[23] = static_cast<uint8_t>(sn >> 4);
-    const auto bytes = legacy_mpdu(frame, (3u << 24) | (uint32_t(sn) << 12) | nssn);
+    const auto bytes = legacy_mpdu(frame, flags | (3u << 24) | (uint32_t(sn) << 12) | nssn);
     dev->handle_mpdu(bytes.data(), bytes.size(), false);
   };
 
@@ -2883,14 +2920,17 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
     CHECK(dev->close_rx_reorder(3, &final_ssn, &final_window) &&
           final_ssn == next && final_window == 64 && delivered.empty(),
           "TLC snapshot includes REMOVE-time MPDUs before close flushes the window");
-    dev->open_rx_reorder(3, final_ssn, final_window, RxReorder::kAwdlTimeoutUs);
+    dev->open_rx_reorder(3, final_ssn, final_window, RxReorder::kAwdlTimeoutUs, true);
     dev->_cmd_depth = 0;
     dev->deliver_deferred();
     CHECK(delivered == std::vector<uint16_t>({buffered, deferred}),
           "TLC recycle delivers both old MPDUs in order");
     const auto old = dev->_reorder.stats().dropped_old;
-    receive(deferred, next);
+    receive(deferred, next, IWX_RX_MPDU_REORDER_BA_OLD_SN);
     CHECK(dev->_reorder.stats().dropped_old == old + 1 && delivered.size() == 2,
+          "first BA_OLD_SN retransmission after TLC restore is dropped");
+    receive(deferred, next);
+    CHECK(dev->_reorder.stats().dropped_old == old + 2 && delivered.size() == 2,
           "restored session drops a retransmission of the deferred MPDU");
     receive(next, next + 1);
     CHECK(delivered == std::vector<uint16_t>({buffered, deferred, next}),
@@ -2967,6 +3007,20 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
       dev->deliver_deferred();
       CHECK(ro.session_state(3, head, window) && head == 99 && !empty && delivered == 1u + !release_first,
             "old MPDU bypasses new reorder session and stale release cannot advance it");
+
+      // After failed REMOVE, closing the old window must also respect the ADD boundary.
+      dev->_cmd_depth = 1;
+      release(120);
+      dev->_last_cmd_rx_seq = dev->_deferred_rx_seq;
+      dev->handle_mpdu(bytes.data(), bytes.size(), false);
+      release(101);
+      dev->sta_commit_rx_ba(0, 3, 99, 64, true, 3);
+      CHECK(pending.size() == 3 && pending[0].cancelled && pending[1].raw && pending[2].release,
+            "STA close leaves post-ADD RX for the reused BAID");
+      dev->_cmd_depth = 0;
+      dev->deliver_deferred();
+      CHECK(ro.session_state(3, head, window) && head == 101 && delivered == 2u + !release_first,
+            "STA replacement window processes the new MPDU and release");
 
       auto &peer = dev->_bz_peers[0];
       peer.used = true;

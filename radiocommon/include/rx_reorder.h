@@ -31,7 +31,8 @@ public:
   explicit RxReorder(Deliver deliver) : _deliver(std::move(deliver)) {}
 
   /* A session the firmware gave `baid`: frames from `ssn` on, `window` wide. */
-  void open(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us = kTimeoutUs);
+  void open(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us = kTimeoutUs,
+            bool restored = false);
   /* Lets out whatever is held, in order, and forgets the session. */
   void close(unsigned baid);
   /* Drops every session and held frame without delivering (card reset). */
@@ -87,8 +88,9 @@ private:
     unsigned baid = 0;
     uint16_t nssn = 0; /* Open: the start sequence */
     uint16_t window = 0;
+    bool restored = false;
   };
-  void open_now(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us);
+  void open_now(unsigned baid, uint16_t ssn, uint16_t window, uint64_t timeout_us, bool restored = false);
   void close_now(unsigned baid);
 
   bool frame_now(const RxFrame &f, uint32_t reorder_data, bool amsdu, bool last_subframe, uint64_t now_us);

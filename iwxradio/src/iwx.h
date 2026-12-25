@@ -354,6 +354,7 @@ private:
   void virtual_sta_protect();
   int virtual_sta_associate(unsigned sta, const uint8_t *peer);
   struct CmdSlot {
+    uint64_t rx_seq = 0;
     bool pending = false, want_resp = false, narrow = false;
     std::vector<uint8_t> resp;
   };
@@ -400,6 +401,7 @@ private:
   void set_ltr();
 
   /* Firmware commands */
+  int take_cmd_response(CmdSlot &slot, std::vector<uint8_t> *resp);
   int send_cmd(uint32_t id, const void *data, size_t len, bool want_resp,
                std::vector<uint8_t> *resp, unsigned timeout_ms = 2000);
   int send_cmd_status(uint32_t id, const void *data, size_t len, uint32_t *status);
@@ -453,9 +455,11 @@ private:
   void bz_recount_ba_tids();
   int bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t window, uint32_t &baid);
   void open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window,
-                       uint64_t timeout_us = RxReorder::kStaTimeoutUs);
-  bool close_rx_reorder(uint32_t baid, uint16_t *final_ssn = nullptr, uint16_t *final_window = nullptr);
-  void retire_deferred_rx_baid(uint32_t baid);
+                       uint64_t timeout_us = RxReorder::kStaTimeoutUs, bool restored = false,
+                       uint64_t retire_max_seq = UINT64_MAX);
+  bool close_rx_reorder(uint32_t baid, uint16_t *final_ssn = nullptr, uint16_t *final_window = nullptr,
+                        uint64_t max_seq = UINT64_MAX);
+  void retire_deferred_rx_baid(uint32_t baid, uint64_t max_seq = UINT64_MAX);
   int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
   int bz_session_protect(unsigned link_id, unsigned mac_id, uint32_t duration_tu);
   /* BE201 late listener: add or remove MAC 0, link 0, station 2 and its queue
@@ -515,8 +519,11 @@ private:
     bool cancelled = false;
     uint8_t release_baid = 0;
     uint16_t release_nssn = 0;
+    uint64_t seq = 0;
   };
   std::deque<DeferredRx> _deferred_rx;
+  uint64_t _deferred_rx_seq = 0;
+  uint64_t _last_cmd_rx_seq = UINT64_MAX;
   std::vector<DeferredRx> *_flush_sink = nullptr;
   bool _delivering_deferred = false;
   unsigned _cmd_depth = 0;

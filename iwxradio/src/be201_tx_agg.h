@@ -341,9 +341,11 @@ void restore_rx_ba_identity(Peer &p, const Peer &saved, unsigned t, uint32_t bai
 }
 
 template<class Queue>
-unsigned invalidate_deferred_baid(Queue &deferred, uint32_t baid, uint32_t mask, unsigned shift) {
+unsigned invalidate_deferred_baid(Queue &deferred, uint32_t baid, uint32_t mask, unsigned shift,
+                                  uint64_t max_seq = UINT64_MAX) {
   unsigned n = 0;
   for (auto &d : deferred) {
+    if (d.seq > max_seq) continue;
     if (d.raw && ((d.reorder_data & mask) >> shift) == baid) {
       d.raw = false;
       ++n;

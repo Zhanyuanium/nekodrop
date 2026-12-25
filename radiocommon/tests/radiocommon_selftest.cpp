@@ -167,6 +167,36 @@ void test_sta_input() {
   check(63, false);
 }
 
+void test_reorder_first_old_sn() {
+  constexpr uint32_t old = 0x80000000u | (3u << 24) | (101u << 12) | 102u;
+  uint8_t bytes[26] = {0x88};
+  RxFrame f{};
+  f.data = bytes;
+  f.len = sizeof(bytes);
+  unsigned delivered = 0;
+  RxReorder r([&](const RxFrame &) { ++delivered; });
+  r.open(3, 102, 64, RxReorder::kAwdlTimeoutUs, true);
+  assert(r.frame(f, old, false, true, 1));
+  assert(r.stats().dropped_old == 1 && delivered == 0);
+  r.open(3, 102, 64);
+  assert(r.frame(f, old, false, true, 2));
+  assert(r.stats().dropped_old == 1 && delivered == 1);
+
+  // Reopening from a release callback queues Op::Open until the release finishes.
+  unsigned callbacks = 0;
+  RxReorder *active = nullptr;
+  RxReorder queued([&](const RxFrame &) {
+    ++callbacks;
+    active->open(3, 102, 64, RxReorder::kAwdlTimeoutUs, true);
+  });
+  active = &queued;
+  queued.open(3, 100, 64);
+  assert(queued.frame(f, (3u << 24) | (101u << 12) | 100u, false, true, 3));
+  queued.release(3, 102);
+  assert(queued.frame(f, old, false, true, 4));
+  assert(queued.stats().dropped_old == 1 && callbacks == 1);
+}
+
 void test_reorder_session_state() {
   unsigned delivered = 0;
   RxReorder r([&](const RxFrame &) { ++delivered; });
@@ -511,6 +541,7 @@ void test_rx_ba_reorder_window_shift_and_invariants() {
 int main() {
   test_sta_yield_dual_counters();
   test_sta_input();
+  test_reorder_first_old_sn();
   test_reorder_session_state();
   test_rx_ba_reorder_window_shift_and_invariants();
   test_wifi_scan_policy();
