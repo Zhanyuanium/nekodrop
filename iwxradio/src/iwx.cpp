@@ -1837,8 +1837,7 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx) {
           !_bz_rx_delba.record(p.addr, static_cast<uint8_t>(1u << t)))
         _log("Bz: RX DELBA queue full, notice dropped");
       if (!err) {
-        retire_deferred_rx_baid(p.baid[t]);
-        _reorder.close(p.baid[t]);
+        close_rx_reorder(p.baid[t]);
         if (late_listener()) {
           p.valid &= static_cast<uint8_t>(~(1u << t));
           bz_recount_ba_tids();
@@ -2162,6 +2161,11 @@ int IwxDevice::bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t
 
 // REMOVE can poll frames from the old session. Deliver them without
 // reordering even if the next ADD immediately reuses the BAID.
+void IwxDevice::close_rx_reorder(uint32_t baid) {
+  retire_deferred_rx_baid(baid);
+  _reorder.close(baid);
+}
+
 void IwxDevice::retire_deferred_rx_baid(uint32_t baid) {
   be201::invalidate_deferred_baid(_deferred_rx, baid, IWX_RX_MPDU_REORDER_BAID_MASK,
                                   IWX_RX_MPDU_REORDER_BAID_SHIFT);
@@ -2330,8 +2334,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
         nic_unlock();
         return false;
       }
-      retire_deferred_rx_baid(p.baid[tid]);
-      _reorder.close(p.baid[tid]);
+      close_rx_reorder(p.baid[tid]);
       p.valid &= static_cast<uint8_t>(~(1u << tid));
     }
     if (!((p.valid >> tid) & 1)) {
@@ -2392,8 +2395,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
     status = IWX_ADD_STA_SUCCESS;
     send_cmd_status(IWX_ADD_STA, &cmd, sizeof(cmd), &status);
-    retire_deferred_rx_baid(p.baid[tid]);
-    _reorder.close(p.baid[tid]);
+    close_rx_reorder(p.baid[tid]);
     p.baid[tid] = 0xff;
     p.valid &= static_cast<uint8_t>(~(1u << tid));
   }
@@ -2477,8 +2479,7 @@ bool IwxDevice::legacy_peer_drop(unsigned slot, bool emit_delba) {
   }
   for (unsigned t = 0; t < 8; t++) {
     if (!((p.valid >> t) & 1)) continue;
-    retire_deferred_rx_baid(p.baid[t]);
-    _reorder.close(p.baid[t]);
+    close_rx_reorder(p.baid[t]);
     if (emit_delba && _closed_rx_ba.size() < 32) {
       ClosedRxBa c{};
       std::memcpy(c.addr, p.addr, 6);
@@ -2596,12 +2597,15 @@ bool IwxDevice::any_peer_station_active(uint64_t t_now, uint64_t idle_limit_us,
 }
 
 bool IwxDevice::take_closed_rx_ba(uint8_t peer_out[6], uint8_t &tid_out) {
-  if (_closed_rx_ba.empty()) return false;
-  const ClosedRxBa c = _closed_rx_ba.front();
-  _closed_rx_ba.pop_front();
-  std::memcpy(peer_out, c.addr, 6);
-  tid_out = c.tid;
-  return true;
+  while (!_closed_rx_ba.empty()) {
+    const ClosedRxBa c = _closed_rx_ba.front();
+    _closed_rx_ba.pop_front();
+    if (!be201::closed_rx_ba_still_closed(_legacy_peers, c.addr, c.tid)) continue;
+    std::memcpy(peer_out, c.addr, 6);
+    tid_out = c.tid;
+    return true;
+  }
+  return false;
 }
 
 bool IwxDevice::retire_idle_rx_ba(uint64_t t_now, uint64_t idle_limit_us) {

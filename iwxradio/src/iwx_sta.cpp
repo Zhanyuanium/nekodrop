@@ -913,7 +913,7 @@ bool IwxDevice::sta_remove_rx_ba(unsigned tid) {
     nic_unlock();
     if (!err) {
       /* Buffered frames go up before the BAID can be reused. */
-      _reorder.close(_sta_baid[tid]);
+      close_rx_reorder(_sta_baid[tid]);
       _sta_ba_tids &= static_cast<uint8_t>(~(1u << tid));
       _sta_baid[tid] = 0xff;
     } else {
@@ -936,7 +936,7 @@ bool IwxDevice::sta_remove_rx_ba(unsigned tid) {
   /* Only forgotten once the firmware confirms (Codex review #23); a failed
    * removal is logged, and a following add still replaces the session. */
   if (ok) {
-    _reorder.close(_sta_baid[tid]);
+    close_rx_reorder(_sta_baid[tid]);
     _sta_ba_tids &= static_cast<uint8_t>(~(1u << tid));
     _sta_baid[tid] = 0xff;
   } else {
@@ -1223,7 +1223,7 @@ void IwxDevice::sta_leave() {
       }
       /* Buffered frames go up before the firmware can reuse these BAIDs. */
       for (unsigned tid = 0; tid < 8; tid++)
-        if ((_sta_ba_tids >> tid) & 1) _reorder.close(_sta_baid[tid]);
+        if ((_sta_ba_tids >> tid) & 1) close_rx_reorder(_sta_baid[tid]);
       if (_sta_sta_added && !_fw_error) {
         iwx_tx_path_flush_cmd f{};
         f.sta_id = htole32(IWX_STATION_ID);
@@ -1369,7 +1369,7 @@ void IwxDevice::sta_leave() {
       if (e) _log("station: could not flush before removing it (" + std::to_string(e) + ")");
     }
     for (unsigned tid = 0; tid < 8; tid++) {
-      if ((_sta_ba_tids >> tid) & 1) _reorder.close(_sta_baid[tid]);
+      if ((_sta_ba_tids >> tid) & 1) close_rx_reorder(_sta_baid[tid]);
     }
     if (_sta_sta_added && !_fw_error) {
       iwx_rm_sta_cmd rm{};

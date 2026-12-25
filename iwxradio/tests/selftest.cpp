@@ -1242,13 +1242,6 @@ int main(int argc, char **argv) {
             be201::mute_awdl_during_visit(true, true) &&
             be201::mute_awdl_during_visit(false, false),
             "quiet BE201 TX-agg visits keep AWDL flowing while interactive/fallback visits mute");
-      using be201::rx_ba_warmup_start;
-      CHECK(rx_ba_warmup_start(0, true, false, true, 100) == 100 &&
-            rx_ba_warmup_start(100, true, false, true, 200) == 100 &&
-            rx_ba_warmup_start(100, false, true, false, 300) == 100 &&
-            rx_ba_warmup_start(100, false, false, false, 400) == 0 &&
-            rx_ba_warmup_start(0, true, false, true, 500) == 500,
-            "retained BA warms once per transfer across repeated ADDBA and pauses");
       struct Agreement {
         uint32_t baid[8]{};
         uint8_t token[8]{};
@@ -1285,6 +1278,82 @@ int main(int argc, char **argv) {
     }
     {
       using namespace be201;
+      constexpr uint64_t bulk = 1000000;
+      uint64_t last_agg = bulk;
+      unsigned wait = 1, singles = 0;
+      bool routing_ok = true, gate_ok = true;
+      awdl_sched::PeerPauseState pause{};
+      for (unsigned ms = 1; ms <= 700; ++ms) {
+        const uint64_t now = bulk + ms * 1000;
+        // Hardware still reports outstanding ACKs even after the host queue drains.
+        const bool via = route_via_agg(true, true, true, true, false, 80, true, bulk, last_agg, now);
+        routing_ok &= via == (ms < 200);
+        if (via) ++wait;
+        else ++singles;
+        const bool active = agg_tx_flow_active(true, false, true, 0, bulk, now);
+        pause.step(active && ms % 40 < 20, now);
+        if (wait && !pause.paused) {
+          wait -= (std::min)(wait, 3u);
+          last_agg = now;
+        }
+        gate_ok &= active == (ms < 500) && (ms < 500 || !pause.paused);
+      }
+      CHECK(routing_ok, "ACK routing expires independently of queued frames and recent ACK TX");
+      CHECK(gate_ok, "residual ACKs cannot hold the peer gate");
+      CHECK(!wait && singles == 501 && pause.pauses && pause.resumes &&
+            agg_tx_flow_active(true, false, true, 1, bulk, bulk + 700000) &&
+            route_via_agg(true, true, true, true, false, 1200, false, 0, 0, bulk) &&
+            route_via_agg(false, true, true, true, false, 80, true, 0, 0, bulk),
+            "ACK queue drains while pending bulk and legacy ordering stay protected");
+    }
+    {
+      using namespace be201;
+      const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
+      RxBulkTrack rx;
+      bool open_a = true;
+      const auto open = [&](const uint8_t *mac) { return open_a || !std::memcmp(mac, b, 6); };
+      const auto grace = [&](uint64_t now, bool paused = false) {
+        return rx.any_ba_grace(now, paused, open, sta_yield::kBaGraceUS);
+      };
+      rx.note(a, 100, 24, 24);
+      CHECK(grace(100) && !grace(1500100) && rx.live_for(a, 1500100), "A expires while still live");
+      rx.note(b, 1500200, 24, 24);
+      CHECK(grace(1500200) && grace(3000199) && !grace(3000200), "B receives its own full BA warmup");
+      rx.reset();
+      rx.note(a, 4000000, 24, 24);
+      CHECK(grace(4000000), "new A warmup");
+      open_a = false;
+      CHECK(!grace(4100000, true), "last BA closing during pause immediately clears A warmup");
+
+      PeerYieldStarter starter;
+      sta_yield::Controller y;
+      y.fresh_start_after_resume = true;
+      y.busy_frames = kYieldStartFrames;
+      y.min_back_us = kFallbackVisitUS;
+      using sta_yield::Action;
+      y.tick(100000, 0, 0, true);
+      for (unsigned i = 0; i < 6; ++i) {
+        starter.note(a, 100001 + i, yield_start_weight(true, true, false, 1500));
+        starter.note(b, 100001 + i, yield_start_weight(true, true, true, 1500));
+      }
+      CHECK(!starter.count() && y.tick(125000, starter.count(), 12, true) == Action::None,
+            "two half bursts cannot pool PM start weight");
+      for (unsigned i = 0; i < 6; ++i) starter.note(a, 125001 + i, 2);
+      CHECK(starter.count() == 24 && y.tick(150000, starter.count(), 18, true) == Action::Pause,
+            "one peer publishes all twelve MTU frames on the next 25 ms tick");
+      y.resumed(175000);
+      starter.reset_window(175000);
+      for (unsigned i = 0; i < 6; ++i) starter.note(b, 175001 + i, 2);
+      CHECK(starter.count() == 24 && y.tick(325000, starter.count(), 24, true) == Action::None,
+            "resume discards previous partial burst");
+      starter.reset_window(325000);
+      y.reset_history(325000, starter.count(), 24);
+      for (unsigned i = 0; i < 6; ++i) starter.note(b, 325001 + i, 2);
+      CHECK(starter.count() == 24 && y.tick(350000, starter.count(), 30, true) == Action::None,
+            "identity reset also discards partial weight without rolling back counters");
+    }
+    {
+      using namespace be201;
       const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
       const auto has_ba = [&](const uint8_t *mac) { return !std::memcmp(mac, a, 6); };
       RxBulkTrack rx;
@@ -1300,7 +1369,7 @@ int main(int argc, char **argv) {
             "retained BA on A does not warm bulk RX from B");
       for (unsigned i = 13; i <= 18; ++i) rx.note(a, i, 24, mtu);
       const bool warm = rx.any_live_with_ba(18, has_ba);
-      CHECK(warm && rx_ba_warmup_start(0, warm, false, warm, 18) == 18,
+      CHECK(warm && rx.any_ba_grace(18, false, has_ba, sta_yield::kBaGraceUS),
             "twelve full-MTU frames from the BA owner enable warmup");
       for (uint8_t i = 3; i <= 5; ++i) {
         uint8_t mac[6] = {2, i};
@@ -1448,7 +1517,7 @@ int main(int argc, char **argv) {
       y.busy_frames = be201::kYieldStartFrames;
       y.fresh_start_after_resume = true;
       y.max_pause_us = be201::kInputBurstUS;
-      y.min_back_us = y.visit_us = sta_yield::kApBusyVisitUS;
+      y.min_back_us = y.visit_us = be201::kFallbackVisitUS;
       y.tick(100000, 0, true);
       constexpr auto burst = be201::kYieldStartFrames;
       CHECK(y.tick(200000, burst, true) == Action::Pause, "BE201 transfer starts");
@@ -1461,12 +1530,46 @@ int main(int argc, char **argv) {
       CHECK(quiet.pauses == 1 && quiet.tick(4700000, burst + 180, true) == Action::Resume &&
             quiet.visiting(5199999) && !quiet.visiting(5200000),
             "quiet BE201 retains 4.5 s AWDL bursts and 500 ms AP visits");
+      // TX input initially holds interactive mode. Only downlink input remains
+      // after the first second. Sample before applying the current tick's action.
+      auto cycle = y;
+      be201::RxBacklogFilter backlog;
+      sta_yield::ApWatch rx_input_watch(be201::kInputBurstFrames, sta_yield::kClickWindowUS,
+                                        be201::kInteractiveHoldUS);
+      uint64_t raw = 0;
+      bool busy = true, continuous = true;
+      for (unsigned i = 0; i <= 400; ++i) {
+        const uint64_t now = 200000 + i * be201::kYieldTickUS;
+        // Allow no usable frames during the first 25 ms. At this phase of
+        // the 60 Hz stream the remaining five ticks see 1+2+1+2+1 frames.
+        if (!cycle.paused && now - backlog.yield_resumed_us > be201::kFallbackRxDrainUS)
+          raw += 1 + i % 2;
+        const auto effective = backlog.sample(now, cycle.paused, raw,
+            busy ? be201::kFallbackRxDrainUS : be201::kRxBacklogDrainUS);
+        const bool rx_in = rx_input_watch.tick(now, effective);
+        if (i == 18) CHECK(!rx_in && effective == 7, "one short visit alone is below the input threshold");
+        if (i == 32) CHECK(rx_in, "the second visit qualifies downlink input across the AWDL pause");
+        busy = i < 40 || rx_in;
+        continuous &= busy;
+        cycle.max_pause_us = busy ? be201::kInputBurstUS : 4500000;
+        cycle.visit_us = cycle.min_back_us = busy ? be201::kFallbackVisitUS : 500000;
+        if (cycle.tick(now, (i + 1) * burst, true) == Action::Resume)
+          backlog.yield_resumed_us = now;
+      }
+      CHECK(continuous, "60 Hz downlink alone keeps every fallback visit interactive after TX stops");
+      CHECK(cycle.pauses == 23, "fallback repeats 300/150 ms cycles for ten seconds");
+      be201::RxBacklogFilter replies;
+      replies.yield_resumed_us = 100000;
+      sta_yield::ApWatch background(be201::kInputBurstFrames, sta_yield::kClickWindowUS, be201::kInteractiveHoldUS);
+      background.tick(100000, 0);
+      CHECK(!background.tick(125000, replies.sample(125000, false, 20, be201::kFallbackRxDrainUS)) &&
+            replies.rx_small_suppressed == 17, "single fallback reply burst contributes at most three frames");
       auto fallback = y;
-      CHECK(fallback.tick(799999, 2 * burst, true) == Action::None &&
-            fallback.tick(800000, 3 * burst, true) == Action::Resume &&
-            fallback.visiting(899999) && !fallback.visiting(900000) &&
-            fallback.tick(900000, 4 * burst, true) == Action::Pause,
-            "BE201 without dynamic quota gets 600 ms bursts and 100 ms visits");
+      CHECK(fallback.tick(499999, 2 * burst, true) == Action::None &&
+            fallback.tick(500000, 3 * burst, true) == Action::Resume &&
+            fallback.visiting(649999) && !fallback.visiting(650000) &&
+            fallback.tick(650000, 4 * burst, true) == Action::Pause,
+            "BE201 without dynamic quota gets 300 ms bursts and 150 ms visits");
       CHECK(!be201::defer_yield_for_interactive(false, true, false) &&
             !be201::defer_yield_for_interactive(true, false, false) &&
             !be201::defer_yield_for_interactive(true, true, true),
@@ -1611,6 +1714,18 @@ int main(int argc, char **argv) {
       uint8_t acceptance[awdl::kAddbaResponseLength];
       awdl::build_addba_response(acceptance, request, pc, 8, false, 0);
       be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 6);
+      struct LegacyPeer { bool used; uint8_t addr[6]; uint8_t valid; };
+      LegacyPeer legacy[2]{};
+      CHECK(be201::closed_rx_ba_still_closed(legacy, phone, 6), "legacy eviction leaves a pending DELBA");
+      legacy[1].used = true;
+      std::memcpy(legacy[1].addr, phone, 6);
+      legacy[1].valid = 1u << 6;
+      if (be201::closed_rx_ba_still_closed(legacy, phone, 6))
+        be201::cancel_rx_ba(queued, phone, 6);
+      CHECK(!queued.front().superseded && queued.front().tx.ready(0) &&
+            be201::closed_rx_ba_still_closed(legacy, phone, 5) &&
+            be201::closed_rx_ba_still_closed(legacy, pc, 6),
+            "legacy reopen in another slot filters only the stale peer/TID notice");
       queued.front().tx.slot = 7;
       be201::queue_rx_ba(queued, acceptance, sizeof(acceptance), 6);
       awdl::build_delba(d, pc, phone, bss, 6, false, 9);
@@ -2100,6 +2215,28 @@ int main(int argc, char **argv) {
              (uint32_t(nssn) & 0xfffu);
     };
     auto f100 = make_qos(100), f101 = make_qos(101), f102 = make_qos(102), f104 = make_qos(104), f105 = make_qos(105);
+    // Both STA REMOVE paths can poll a last MPDU before the BAID is recycled.
+    for (bool mld : {false, true}) {
+      struct Deferred { bool raw; uint32_t reorder_data; };
+      unsigned delivered = 0;
+      const auto deliver = [&](const RxFrame &) { ++delivered; };
+      RxReorder sta_ro(deliver);
+      sta_ro.open(3, 99, mld ? 64 : 32);
+      std::deque<Deferred> pending{{true, rdata(3, 100, 101)}};
+      be201::invalidate_deferred_baid(pending, 3, 0x7f000000, 24);
+      sta_ro.close(3);
+      sta_ro.open(3, 100, 32);
+      const auto &old = pending.front();
+      if (!old.raw || !sta_ro.frame(wrap(f100), old.reorder_data, false, true, 999)) deliver(wrap(f100));
+      uint16_t head = 0, window = 0;
+      CHECK(!old.raw && delivered == 1 &&
+            sta_ro.session_state(3, head, window) && head == 100 && window == 32,
+            mld ? "MLD STA deferred delivery preserves reused BAID" : "legacy STA deferred delivery preserves reused BAID");
+      CHECK(sta_ro.frame(wrap(f100), rdata(3, 100, 101), false, true, 1000) &&
+            sta_ro.session_state(3, head, window) && head == 101 && delivered == 2,
+            "new STA agreement still accepts the first sequence number");
+      sta_ro.close(3);
+    }
     /* Unopened BAIDs (e.g. invalid 0x7f) pass straight through. */
     CHECK(!ro.frame(wrap(f100), rdata(0x7f, 100, 101), false, true, 1000) &&
               !ro.frame(wrap(f100), rdata(5, 100, 101), false, true, 1000) && out.empty(),
