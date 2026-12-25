@@ -25,21 +25,37 @@ constexpr uint64_t kYieldTickUS = 25000;
 constexpr uint64_t kInteractiveHoldUS = 3000000;
 constexpr uint64_t kInputBurstFrames = 8;
 constexpr uint64_t kInputBurstUS = 600000;
-constexpr uint64_t kRxBacklogDrainUS = 250000;
+constexpr uint64_t kRxBacklogDrainUS = 300000;
+constexpr uint64_t kRxSmallMaxPerTick = 3;
 
 // The AP flushes buffered downlink packets when the station wakes up.
-// Keep feeding ApWatch a flat count so its window and hold age normally.
+// Suppress arrivals while paused and during the initial drain window, and cap
+// per-tick increments so a single-tick burst of background replies cannot trip
+// the interactive detector while sustained 60+ Hz input triggers normally.
 struct RxBacklogFilter {
   uint64_t last_raw = 0, rx_small_suppressed = 0, yield_resumed_us = 0;
 
   uint64_t sample(uint64_t now, bool paused, uint64_t raw) {
-    if (raw < last_raw) rx_small_suppressed = raw;
-    else if (paused || (yield_resumed_us && now - yield_resumed_us < kRxBacklogDrainUS))
-      rx_small_suppressed += raw - last_raw;
+    if (raw < last_raw) {
+      rx_small_suppressed = raw;
+    } else {
+      const uint64_t delta = raw - last_raw;
+      if (paused || (yield_resumed_us && now - yield_resumed_us < kRxBacklogDrainUS))
+        rx_small_suppressed += delta;
+      else if (delta > kRxSmallMaxPerTick)
+        rx_small_suppressed += delta - kRxSmallMaxPerTick;
+    }
     last_raw = raw;
     return raw - rx_small_suppressed;
   }
 };
+
+// BE201 TX-agg uses firmware dynamic quota sharing during quiet AP visits, so
+// host software only mutes AWDL during a visit when interactive Wi-Fi is active
+// (or on non-TX-agg fallback paths).
+constexpr bool mute_awdl_during_visit(bool be201_tx, bool ap_busy) {
+  return !be201_tx || ap_busy;
+}
 
 constexpr bool counts_for_bulk(bool be201_tx, size_t len) {
   return len >= (be201_tx ? kBulkMinFrameBytes : 300u);
