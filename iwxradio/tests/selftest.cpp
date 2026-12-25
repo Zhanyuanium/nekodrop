@@ -8,6 +8,7 @@
 #include <deque>
 #include <string>
 
+#include "../src/iwx.h"
 #include "../src/iwxreg.h"
 #include "../src/iwx_igtk_cmd.h"
 #include "../src/iwx_mld_cmd.h"
@@ -35,6 +36,18 @@
 #include <vector>
 
 static int failures = 0;
+
+struct IwxRxTest {
+  static void releases(const std::vector<uint8_t> &mpdu);
+};
+
+struct Deferred {
+  bool raw;
+  uint32_t reorder_data;
+  bool release = false, cancelled = false;
+  uint8_t release_baid = 0;
+  uint16_t release_nssn = 0;
+};
 
 #define EXPECT_SIZE(type, n)                                                            \
   do {                                                                                  \
@@ -1243,10 +1256,14 @@ int main(int argc, char **argv) {
             be201::mute_awdl_during_visit(false, false),
             "quiet BE201 TX-agg visits keep AWDL flowing while interactive/fallback visits mute");
       struct Agreement {
+        uint8_t valid = 0;
+        uint32_t rx_ba_gen = 0;
         uint32_t baid[8]{};
         uint8_t token[8]{};
         uint16_t ssn[8]{}, window[8]{};
       } saved, restored;
+      uint32_t seq = 0;
+      be201::open_rx_ba_tid(saved, 2, seq);
       saved.baid[2] = 3;
       saved.token[2] = 7;
       saved.ssn[2] = 4094;
@@ -1265,7 +1282,41 @@ int main(int argc, char **argv) {
             be201::rx_ba_params_match(restored.token[2], restored.ssn[2], restored.window[2], 7, 4094, 64),
             "TLC recycle resumes at live head but recognizes original negotiated ADDBA");
 
-      struct Deferred { bool raw; uint32_t reorder_data; };
+      const uint8_t peer[6] = {2, 3};
+      constexpr uint64_t grace = sta_yield::kBaGraceUS;
+      for (int scenario = 0; scenario < 3; ++scenario) {
+        auto p = saved;
+        uint32_t generation = seq;
+        be201::RxBulkTrack bulk;
+        const auto tick = [&](uint64_t now) {
+          bulk.note(peer, now, 24, 24);
+          return bulk.any_ba_grace(now, false, [&](const uint8_t *) { return p.valid ? p.rx_ba_gen : 0u; }, grace);
+        };
+        CHECK(p.rx_ba_gen == 1 && tick(1) && !tick(1 + grace), "initial RX BA warmup expires");
+        const auto now = 2 + grace;
+        if (scenario == 2) {
+          p = restored;
+          CHECK(p.valid == saved.valid && p.rx_ba_gen == 1 && !tick(now), "TLC restore preserves elapsed RX BA warmup");
+          continue;
+        }
+        if (scenario == 0) {
+          be201::close_rx_ba_tid(p, 2);
+          CHECK(!p.valid && !p.rx_ba_gen, "replacement closes the last TID");
+        } else {
+          p = Agreement{};
+        }
+        be201::open_rx_ba_tid(p, 2, generation);
+        CHECK(p.rx_ba_gen == 2 && tick(now) && tick(now + grace - 1) && !tick(now + grace),
+              scenario == 0 ? "last-TID ADDBA replacement renews full warmup without DELBA"
+                            : "same-batch eviction and reopen renew full warmup");
+      }
+      seq = UINT32_MAX;
+      Agreement wrapped;
+      be201::open_rx_ba_tid(wrapped, 1, seq);
+      be201::open_rx_ba_tid(wrapped, 2, seq);
+      be201::close_rx_ba_tid(wrapped, 1);
+      CHECK(seq == 1 && wrapped.rx_ba_gen == 1, "generation skips zero and survives another TID");
+
       std::deque<Deferred> frames = {{true, 0x83000001}, {true, 0x04000000}, {false, 0x03000002},
                                      {true, 0x03000003}};
       const auto retire = [&] { return be201::invalidate_deferred_baid(frames, 3, 0x7f000000, 24); };
@@ -1303,11 +1354,16 @@ int main(int argc, char **argv) {
       using namespace be201;
       const uint8_t a[6] = {2, 1}, b[6] = {2, 2};
       uint8_t frame[24]{};
-      std::memcpy(frame + 10, a, 6);
-      CHECK(!is_retired_tx_sa(false, a, frame, sizeof(frame)) && !is_retired_tx_sa(true, a, frame, 15) &&
-            is_retired_tx_sa(true, a, frame, 16), "rotation rejects only complete retired SHM source addresses");
-      std::memcpy(frame + 10, b, 6);
-      CHECK(!is_retired_tx_sa(true, a, frame, sizeof(frame)), "new-SA SHM frames survive rotation");
+      const uint8_t c[6] = {2, 3};
+      const auto stale = [&](const uint8_t *active, const uint8_t *sa, bool rotated = true) {
+        std::memcpy(frame + 10, sa, 6);
+        return is_stale_tx_sa(rotated, active, frame, sizeof(frame));
+      };
+      CHECK(!stale(a, b, false) && !is_stale_tx_sa(true, a, frame, 15) &&
+            is_stale_tx_sa(true, a, frame, 16), "unrotated and short SHM frames pass through");
+      CHECK(stale(b, a) && !stale(b, b), "A -> B accepts B only");
+      CHECK(stale(c, a) && stale(c, b) && !stale(c, c), "A -> B -> C rejects both stale SHM addresses");
+      CHECK(stale(a, b) && !stale(a, a), "A -> B -> A accepts current A again");
 
       PeerYieldStarter starter;
       RxBulkTrack rx;
@@ -2305,9 +2361,9 @@ int main(int argc, char **argv) {
              (uint32_t(nssn) & 0xfffu);
     };
     auto f100 = make_qos(100), f101 = make_qos(101), f102 = make_qos(102), f104 = make_qos(104), f105 = make_qos(105);
+    IwxRxTest::releases(f100);
     // Both STA REMOVE paths can poll a last MPDU before the BAID is recycled.
     for (bool mld : {false, true}) {
-      struct Deferred { bool raw; uint32_t reorder_data; };
       unsigned delivered = 0;
       const auto deliver = [&](const RxFrame &) { ++delivered; };
       RxReorder sta_ro(deliver);
@@ -2700,4 +2756,61 @@ int main(int argc, char **argv) {
 
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures ? 1 : 0;
+}
+void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
+  for (bool bar : {false, true}) {
+    for (bool release_first : {false, true}) {
+      auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
+      unsigned delivered = 0, empty = 0;
+      dev->set_rx_handler([&](const RxFrame &f) {
+        if (!f.len) ++empty;
+        else if (f.len == mpdu.size() && !std::memcmp(f.data, mpdu.data(), f.len)) ++delivered;
+      });
+      const auto release = [&](uint16_t nssn) {
+        const iwx_frame_release normal{3, 0, htole16(nssn)};
+        const iwx_bar_frame_release from_bar{0, htole32((3u << 24) | nssn)};
+        const size_t size = bar ? sizeof(from_bar) : sizeof(normal);
+        std::vector<uint8_t> bytes(sizeof(iwx_rx_packet) + size);
+        auto *pkt = reinterpret_cast<iwx_rx_packet *>(bytes.data());
+        pkt->hdr.qid = 0x80;
+        pkt->hdr.cmd = bar ? IWX_BAR_FRAME_RELEASE : IWX_FRAME_RELEASE;
+        if (bar) std::memcpy(pkt->data, &from_bar, size);
+        else std::memcpy(pkt->data, &normal, size);
+        dev->handle_packet(bytes.data(), bytes.size());
+      };
+      const size_t offset = dev->gen3() ? sizeof(iwx_rx_mpdu_desc) : IWX_RX_DESC_SIZE_V1;
+      std::vector<uint8_t> bytes(offset + mpdu.size());
+      auto *desc = reinterpret_cast<iwx_rx_mpdu_desc *>(bytes.data());
+      desc->status = htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK | IWX_RX_MPDU_RES_STATUS_OVERRUN_OK);
+      desc->mpdu_len = htole16(static_cast<uint16_t>(mpdu.size()));
+      desc->reorder_data = htole32((3u << 24) | (100u << 12) | 99u);
+      std::memcpy(bytes.data() + offset, mpdu.data(), mpdu.size());
+
+      auto &ro = dev->_reorder;
+      ro.open(3, 99, 64); // Leave a hole so only the release can deliver SN 100.
+      dev->_cmd_depth = 1;
+      if (release_first) release(101);
+      dev->handle_mpdu(bytes.data(), bytes.size(), false);
+      if (!release_first) release(101);
+      uint16_t head = 0, window = 0;
+      CHECK(dev->_deferred_rx.size() == 2 && !delivered && ro.session_state(3, head, window) && head == 99,
+            "command defers both MPDU and release");
+      dev->_cmd_depth = 0;
+      dev->deliver_deferred();
+      CHECK(ro.session_state(3, head, window) && head == 101 && !empty &&
+            delivered == unsigned(!release_first) && ro.stats().dropped_old == unsigned(release_first),
+            release_first ? "release before MPDU drops stale SN 100" : "MPDU before release delivers SN 100");
+
+      dev->_cmd_depth = 1;
+      release(150);
+      dev->close_rx_reorder(3);
+      CHECK(dev->_deferred_rx.size() == 1 && dev->_deferred_rx.front().cancelled &&
+            !dev->_deferred_rx.front().release, "BAID retirement marks the pending notification cancelled");
+      ro.open(3, 10, 64);
+      dev->_cmd_depth = 0;
+      dev->deliver_deferred();
+      CHECK(dev->_deferred_rx.empty() && !empty && ro.session_state(3, head, window) && head == 10,
+            "REMOVE cancels deferred release without empty delivery or advancing reused BAID");
+    }
+  }
 }

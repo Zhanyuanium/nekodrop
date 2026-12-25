@@ -152,7 +152,7 @@ public:
   uint32_t ba_epoch() const { return _ba_epoch; }
   using AggStats = RadioAggStats;
   const AggStats &agg_stats() const { return _agg_stats; }
-  bool rx_ba_open_for_peer(const uint8_t peer[6]) const;
+  uint32_t rx_ba_session_gen(const uint8_t peer[6]) const;
   bool rx_ba_open(unsigned tid) const { return tid < 8 && (_ba_tids >> tid) & 1; }
   /* Promiscuous receive on the listener on/off (off while a BA session is open). */
   bool set_promiscuous(bool on);
@@ -500,16 +500,22 @@ private:
   /* Frames that arrive while a command waits for its answer: the handler may
    * send commands itself, so they are delivered once no command is waiting
    * (otherwise poll() re-enters and the same receive buffer is handled again). */
+  friend struct IwxRxTest;
   struct DeferredRx {
     std::vector<uint8_t> frame;
     RxFrame meta;
     bool raw = false; /* straight from the card: reordering still to do */
     uint32_t reorder_data = 0;
     bool amsdu = false, last_subframe = false;
+    bool release = false;
+    bool cancelled = false;
+    uint8_t release_baid = 0;
+    uint16_t release_nssn = 0;
   };
   std::deque<DeferredRx> _deferred_rx;
   bool _delivering_deferred = false;
   unsigned _cmd_depth = 0;
+  void handle_frame_release(uint8_t baid, uint16_t nssn);
   void deliver_deferred();
   RxReorder _reorder;
   Options _opt;
@@ -559,11 +565,13 @@ private:
   bool _agg_he80_active = false;
   uint16_t _agg_seq = 0;
   uint32_t _ba_epoch = 0;
+  uint32_t _rx_ba_gen_seq = 0;
   AggStats _agg_stats;
   struct LegacyBaPeer {
     bool used = false;
     uint8_t addr[6] = {};
     uint8_t valid = 0; /* TIDs with an open RX BAID */
+    uint32_t rx_ba_gen = 0;
     uint8_t token[8] = {};
     uint8_t baid[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     uint64_t open_us = 0;
@@ -646,6 +654,7 @@ private:
     bool used = false;
     uint8_t addr[6] = {};
     uint8_t valid = 0; /* TIDs with a BAID */
+    uint32_t rx_ba_gen = 0;
     uint8_t token[8] = {};
     uint16_t ssn[8] = {};
     uint16_t window[8] = {};

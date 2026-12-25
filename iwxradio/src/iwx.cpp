@@ -1840,7 +1840,7 @@ bool IwxDevice::bz_peer_remove(unsigned slot, bool notify_rx) {
       if (!err) {
         close_rx_reorder(p.baid[t]);
         if (late_listener()) {
-          p.valid &= static_cast<uint8_t>(~(1u << t));
+          be201::close_rx_ba_tid(p, t);
           bz_recount_ba_tids();
         }
       }
@@ -1901,7 +1901,6 @@ bool IwxDevice::bz_peer_recycle_tlc(unsigned slot) {
         // Firmware resumes at the live head. Duplicate requests still refer
         // to the session originally negotiated with the peer.
         be201::restore_rx_ba_identity(p, saved, t, baid);
-        p.valid |= static_cast<uint8_t>(1u << t);
         _reorder.open(baid, rx.ssn[t], rx.window[t], RxReorder::kAwdlTimeoutUs);
       }
       bz_recount_ba_tids();
@@ -2172,13 +2171,13 @@ void IwxDevice::retire_deferred_rx_baid(uint32_t baid) {
                                   IWX_RX_MPDU_REORDER_BAID_SHIFT);
 }
 
-bool IwxDevice::rx_ba_open_for_peer(const uint8_t peer[6]) const {
-  const auto open = [&](const auto &peers) {
+uint32_t IwxDevice::rx_ba_session_gen(const uint8_t peer[6]) const {
+  const auto generation = [&](const auto &peers) -> uint32_t {
     for (const auto &p : peers)
-      if (p.used && p.valid && !std::memcmp(p.addr, peer, 6)) return true;
-    return false;
+      if (p.used && p.valid && !std::memcmp(p.addr, peer, 6)) return p.rx_ba_gen;
+    return 0;
   };
-  return mld_path() ? open(_bz_peers) : open(_legacy_peers);
+  return mld_path() ? generation(_bz_peers) : generation(_legacy_peers);
 }
 
 int IwxDevice::bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id) {
@@ -2336,14 +2335,14 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
         return false;
       }
       close_rx_reorder(p.baid[tid]);
-      p.valid &= static_cast<uint8_t>(~(1u << tid));
+      be201::close_rx_ba_tid(p, tid);
     }
     if (!((p.valid >> tid) & 1)) {
       uint32_t baid = 0;
       err = bz_baid_add(sta, tid, ssn, window, baid);
       if (!err) {
         p.baid[tid] = baid;
-        p.valid |= static_cast<uint8_t>(1u << tid);
+        be201::open_rx_ba_tid(p, tid, _rx_ba_gen_seq);
         p.token[tid] = token;
         p.ssn[tid] = ssn;
         p.window[tid] = window;
@@ -2398,7 +2397,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     send_cmd_status(IWX_ADD_STA, &cmd, sizeof(cmd), &status);
     close_rx_reorder(p.baid[tid]);
     p.baid[tid] = 0xff;
-    p.valid &= static_cast<uint8_t>(~(1u << tid));
+    be201::close_rx_ba_tid(p, tid);
   }
   if (!((p.valid >> tid) & 1)) {
     iwx_add_sta_cmd cmd{};
@@ -2435,7 +2434,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
            std::to_string(sta_id) + ", tid " + std::to_string(tid) + ")");
       return false;
     }
-    p.valid |= static_cast<uint8_t>(1u << tid);
+    be201::open_rx_ba_tid(p, tid, _rx_ba_gen_seq);
     p.token[tid] = token;
     p.baid[tid] = static_cast<uint8_t>(baid);
     p.open_us = now_us();
@@ -3076,7 +3075,7 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
       if (bz_baid_remove(p.baid[tid], tid, bz_peer_sta_id(i))) {
         ok = false;
       } else {
-        p.valid &= static_cast<uint8_t>(~(1u << tid));
+        be201::close_rx_ba_tid(p, tid);
         retire_deferred_rx_baid(p.baid[tid]);
         closed[nclosed++] = p.baid[tid];
       }
@@ -3112,7 +3111,7 @@ bool IwxDevice::remove_rx_ba(unsigned tid, const uint8_t *peer) {
     retire_deferred_rx_baid(p.baid[tid]);
     closed[nclosed++] = p.baid[tid];
     p.baid[tid] = 0xff;
-    p.valid &= static_cast<uint8_t>(~(1u << tid));
+    be201::close_rx_ba_tid(p, tid);
     const bool holds_agg = (_agg_queue_enabled || _agg_active) && _agg_sta_id == sta_id;
     if (p.valid == 0 && !holds_agg) {
       iwx_rm_sta_cmd rm{};
@@ -4354,12 +4353,26 @@ int IwxDevice::transmit_on(TxRing &ring, const uint8_t *frame, size_t len, const
 
 /* ------------------------------------------------------------------ receive */
 
+void IwxDevice::handle_frame_release(uint8_t baid, uint16_t nssn) {
+  if (be201::should_defer_rx(_cmd_depth, false, !_deferred_rx.empty())) {
+    if (_deferred_rx.size() < 1024)
+      _deferred_rx.push_back({.release = true, .release_baid = baid, .release_nssn = nssn});
+    return;
+  }
+  _reorder.release(baid, nssn);
+}
+
 void IwxDevice::deliver_deferred() {
   if (_delivering_deferred) return;
   _delivering_deferred = true;
   while (_cmd_depth == 0 && !_deferred_rx.empty()) {
     DeferredRx d = std::move(_deferred_rx.front());
     _deferred_rx.pop_front();
+    if (d.cancelled) continue;
+    if (d.release) {
+      _reorder.release(d.release_baid, d.release_nssn);
+      continue;
+    }
     d.meta.data = d.frame.data();
     d.meta.len = d.frame.size();
     if (d.raw) rx_in(d.meta, d.reorder_data, d.amsdu, d.last_subframe);
@@ -4499,15 +4512,15 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   case IWX_FRAME_RELEASE:
     if (plen >= sizeof(iwx_frame_release)) {
       const auto *r = reinterpret_cast<const iwx_frame_release *>(payload);
-      _reorder.release(r->baid, static_cast<uint16_t>(le16toh(r->nssn) & 0xfff));
+      handle_frame_release(r->baid, static_cast<uint16_t>(le16toh(r->nssn) & 0xfff));
     }
     break;
   case IWX_BAR_FRAME_RELEASE:
     if (plen >= sizeof(iwx_bar_frame_release)) {
       const auto *r = reinterpret_cast<const iwx_bar_frame_release *>(payload);
       const uint32_t info = le32toh(r->ba_info);
-      _reorder.release((info & IWX_BAR_FRAME_RELEASE_BAID_MASK) >> 24,
-                       static_cast<uint16_t>(info & IWX_BAR_FRAME_RELEASE_NSSN_MASK));
+      handle_frame_release(static_cast<uint8_t>((info & IWX_BAR_FRAME_RELEASE_BAID_MASK) >> 24),
+                           static_cast<uint16_t>(info & IWX_BAR_FRAME_RELEASE_NSSN_MASK));
     }
     break;
   case IWX_TX_CMD:

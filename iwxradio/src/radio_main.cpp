@@ -533,8 +533,7 @@ int main(int argc, char **argv) {
     const bool capture_on = !opt.pcap.empty() && capture.open(opt.pcap);
     if (!opt.pcap.empty()) log_line(capture_on ? "capturing to " + opt.pcap : "cannot write " + opt.pcap);
     uint8_t dev_address[6] = {};
-    uint8_t retired_dev_addr[6] = {};
-    bool have_retired_dev_addr = false;
+    bool mac_rotated = false;
     bool beacon_heard = false;
     uint64_t tx_held_passive = 0;
     uint8_t peer_seq[16] = {};
@@ -1328,7 +1327,7 @@ int main(int argc, char **argv) {
     uint16_t mgmt_seq = 0;
     const auto clear_closed_ba_warmup = [&](const uint8_t *peer) {
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
-        if (be201_tx && !dev.rx_ba_open_for_peer(peer)) rx_bulk.on_rx_ba_closed(peer);
+        if (be201_tx && dev.rx_ba_session_gen(peer) == 0) rx_bulk.on_rx_ba_closed(peer);
       }
     };
     const auto queue_recipient_delba = [&](const uint8_t *peer, uint8_t tid) {
@@ -1560,7 +1559,7 @@ int main(int argc, char **argv) {
           const uint8_t *frame = req.payload.data() + rt.length;
           const size_t len = req.payload.size() - rt.length;
           if (len < 10) continue;
-          if (be201::is_retired_tx_sa(have_retired_dev_addr, retired_dev_addr, frame, len)) {
+          if (be201::is_stale_tx_sa(mac_rotated, dev_address, frame, len)) {
             uq_dropped++;
             continue;
           }
@@ -1685,11 +1684,9 @@ int main(int argc, char **argv) {
               ++input_frames;
           }
         } else if (req.type == RADIO_LINK_SET_ADDRESS && req.payload.size() == 6) {
-          uint8_t prev_addr[6];
-          std::memcpy(prev_addr, dev_address, 6);
-          const bool had_addr = (prev_addr[0] | prev_addr[1] | prev_addr[2] |
-                                 prev_addr[3] | prev_addr[4] | prev_addr[5]) != 0;
-          const bool mac_changed = std::memcmp(prev_addr, req.payload.data(), 6) != 0;
+          const bool had_addr = (dev_address[0] | dev_address[1] | dev_address[2] |
+                                 dev_address[3] | dev_address[4] | dev_address[5]) != 0;
+          const bool mac_changed = std::memcmp(dev_address, req.payload.data(), 6) != 0;
           if (had_addr && mac_changed) {
             /* In-place AWDL MAC rotation (#231): tear down per-MAC Block Ack
              * sessions before cycling the firmware MAC/link context (including
@@ -1744,17 +1741,16 @@ int main(int argc, char **argv) {
           }
           if (updated) std::memcpy(dev_address, req.payload.data(), 6);
           if (had_addr && mac_changed && updated) {
-            std::memcpy(retired_dev_addr, prev_addr, 6);
-            have_retired_dev_addr = true;
+            mac_rotated = true;
             // In-flight frames keep their slots until status, but cannot retry.
             for (auto &f : uq) {
-              if (f.rx_ba_tid >= 0 || be201::is_retired_tx_sa(true, prev_addr, f.frame.data(), f.frame.size())) {
+              if (f.rx_ba_tid >= 0 || be201::is_stale_tx_sa(mac_rotated, dev_address, f.frame.data(), f.frame.size())) {
                 f.superseded = true;
                 if (f.tx.slot < 0) f.tx.abandon = true;
               }
             }
             for (auto it = mcastq.begin(); it != mcastq.end();) {
-              if (be201::is_retired_tx_sa(true, prev_addr, it->frame.data(), it->frame.size())) {
+              if (be201::is_stale_tx_sa(mac_rotated, dev_address, it->frame.data(), it->frame.size())) {
                 it = mcastq.erase(it);
               } else {
                 ++it;
@@ -2303,7 +2299,7 @@ int main(int argc, char **argv) {
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             if (be201_tx)
               ba_grace = rx_bulk.any_ba_grace(t, yield.paused,
-                  [&](const uint8_t *mac) { return dev.rx_ba_open_for_peer(mac); }, sta_yield::kBaGraceUS);
+                  [&](const uint8_t *mac) { return dev.rx_ba_session_gen(mac); }, sta_yield::kBaGraceUS);
           }
           const bool defer = be201::defer_yield_for_interactive(be201_tx, ap_busy, ba_grace);
           const uint64_t busy_pause = be201_interactive ? (be201_tx ? sta_yield::kBaGraceUS : be201::kInputBurstUS)
