@@ -25,6 +25,7 @@ public:
 
   static constexpr unsigned kMaxBaid = 128;
   static constexpr uint64_t kTimeoutUs = 100000;     /* RX_REORDER_BUF_TIMEOUT_MQ */
+  static constexpr uint64_t kStaTimeoutUs = kTimeoutUs;
   static constexpr uint64_t kAwdlTimeoutUs = 450000; /* spans 6 off-channel AWDL EAWs (393 ms) + return retry */
 
   explicit RxReorder(Deliver deliver) : _deliver(std::move(deliver)) {}

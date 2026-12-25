@@ -1903,7 +1903,7 @@ bool IwxDevice::bz_peer_recycle_tlc(unsigned slot) {
         // Firmware resumes at the live head. Duplicate requests still refer
         // to the session originally negotiated with the peer.
         be201::restore_rx_ba_identity(p, saved, t, baid);
-        _reorder.open(baid, rx.ssn[t], rx.window[t], RxReorder::kAwdlTimeoutUs);
+        open_rx_reorder(baid, rx.ssn[t], rx.window[t], RxReorder::kAwdlTimeoutUs);
       }
       bz_recount_ba_tids();
       if (p.valid)
@@ -2163,6 +2163,12 @@ int IwxDevice::bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t
 
 // REMOVE can poll frames from the old session. Deliver them without
 // reordering even if the next ADD immediately reuses the BAID.
+void IwxDevice::open_rx_reorder(uint32_t baid, uint16_t ssn, uint16_t window, uint64_t timeout_us) {
+  // Old-session RX can arrive during the ADD wait, even after a local close.
+  retire_deferred_rx_baid(baid);
+  _reorder.open(baid, ssn, window, timeout_us);
+}
+
 void IwxDevice::close_rx_reorder(uint32_t baid) {
   retire_deferred_rx_baid(baid);
   _reorder.close(baid);
@@ -2348,7 +2354,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
         p.token[tid] = token;
         p.ssn[tid] = ssn;
         p.window[tid] = window;
-        _reorder.open(baid, ssn, window, RxReorder::kAwdlTimeoutUs);
+        open_rx_reorder(baid, ssn, window, RxReorder::kAwdlTimeoutUs);
         if (_card.ma) {
           _ma_ba_seen_us = now_us();
           /* Log the first frames of every later session too: after a transfer
@@ -2440,7 +2446,7 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     p.token[tid] = token;
     p.baid[tid] = static_cast<uint8_t>(baid);
     p.open_us = now_us();
-    _reorder.open(baid, ssn, window, RxReorder::kAwdlTimeoutUs);
+    open_rx_reorder(baid, ssn, window, RxReorder::kAwdlTimeoutUs);
     _log("Block Ack: receive session open (BAID " + std::to_string(baid) + "), station " +
          std::to_string(sta_id) + ", tid " + std::to_string(tid) + ", window " +
          std::to_string(window));

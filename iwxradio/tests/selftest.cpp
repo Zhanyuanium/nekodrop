@@ -38,6 +38,8 @@
 static int failures = 0;
 
 struct IwxRxTest {
+  static void send_release(IwxDevice &dev, bool bar, uint16_t nssn);
+  static void awdl_replacement(const std::vector<uint8_t> &mpdu);
   static void releases(const std::vector<uint8_t> &mpdu);
   static void batch(const std::vector<uint8_t> &mpdu);
 };
@@ -2362,6 +2364,7 @@ int main(int argc, char **argv) {
              (uint32_t(nssn) & 0xfffu);
     };
     auto f100 = make_qos(100), f101 = make_qos(101), f102 = make_qos(102), f104 = make_qos(104), f105 = make_qos(105);
+    IwxRxTest::awdl_replacement(f100);
     IwxRxTest::releases(f100);
     IwxRxTest::batch(f100);
     // Both STA REMOVE paths can poll a last MPDU before the BAID is recycled.
@@ -2769,6 +2772,66 @@ static std::vector<uint8_t> legacy_mpdu(const std::vector<uint8_t> &frame, uint3
   return bytes;
 }
 
+void IwxRxTest::send_release(IwxDevice &dev, bool bar, uint16_t nssn) {
+  const iwx_frame_release normal{3, 0, htole16(nssn)};
+  const iwx_bar_frame_release from_bar{0, htole32((3u << 24) | nssn)};
+  const size_t size = bar ? sizeof(from_bar) : sizeof(normal);
+  std::vector<uint8_t> bytes(sizeof(iwx_rx_packet) + size);
+  auto *pkt = reinterpret_cast<iwx_rx_packet *>(bytes.data());
+  pkt->hdr.qid = 0x80;
+  pkt->hdr.cmd = bar ? IWX_BAR_FRAME_RELEASE : IWX_FRAME_RELEASE;
+  if (bar) std::memcpy(pkt->data, &from_bar, size);
+  else std::memcpy(pkt->data, &normal, size);
+  dev.handle_packet(bytes.data(), bytes.size());
+}
+
+void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
+  for (bool bar : {false, true}) {
+    auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
+    std::vector<uint16_t> delivered;
+    dev->set_rx_handler([&](const RxFrame &f) {
+      delivered.push_back(f.len >= 24 ? (f.data[22] | (f.data[23] << 8)) >> 4 : 0xffff);
+    });
+    const auto receive = [&](uint16_t sn, uint16_t nssn) {
+      auto frame = mpdu;
+      frame[22] = static_cast<uint8_t>(sn << 4);
+      frame[23] = static_cast<uint8_t>(sn >> 4);
+      const auto bytes = legacy_mpdu(frame, (3u << 24) | (uint32_t(sn) << 12) | nssn);
+      dev->handle_mpdu(bytes.data(), bytes.size(), false);
+    };
+
+    // Non-BE201 MLD proceeds with local close even when REMOVE fails.
+    dev->open_rx_reorder(3, 109, 64, RxReorder::kAwdlTimeoutUs);
+    dev->_nic_locks = 1;
+    dev->_fw_error = true;
+    CHECK(dev->bz_baid_remove(3, 0, 1) != 0, "AWDL REMOVE fails offline");
+    dev->_fw_error = false;
+    dev->close_rx_reorder(3);
+
+    // Firmware still reports the old session while ADD waits for its response.
+    dev->_cmd_depth = 1;
+    receive(110, 109);
+    send_release(*dev, bar, 120);
+    dev->_cmd_depth = 0;
+    const auto &pending = dev->_deferred_rx;
+    CHECK(pending.size() == 2 && pending.front().raw && pending.back().release && delivered.empty(),
+          "AWDL ADD wait queues old MPDU and release after close");
+    dev->open_rx_reorder(3, 99, 64, RxReorder::kAwdlTimeoutUs);
+    CHECK(pending.size() == 2 && !pending.front().raw && pending.back().cancelled,
+          "AWDL BAID reuse bypasses reorder for old MPDU and cancels release");
+    dev->deliver_deferred();
+    uint16_t head = 0, window = 0;
+    const auto &ro = dev->_reorder;
+    CHECK(pending.empty() && delivered == std::vector<uint16_t>{110} &&
+          ro.session_state(3, head, window) && head == 99 && !ro.stats().notifications,
+          "old AWDL RX leaves the negotiated SSN intact");
+    for (uint16_t sn = 99; sn <= 105; ++sn) receive(sn, sn + 1);
+    CHECK(delivered == std::vector<uint16_t>({110, 99, 100, 101, 102, 103, 104, 105}) &&
+          ro.session_state(3, head, window) && head == 106 && !ro.stats().dropped_old,
+          "replacement AWDL session delivers SN 99 through 105 in order without drops");
+  }
+}
+
 void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
   for (bool bar : {false, true}) {
     for (bool release_first : {false, true}) {
@@ -2778,18 +2841,7 @@ void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
         if (!f.len) ++empty;
         else if (f.len == mpdu.size() && !std::memcmp(f.data, mpdu.data(), f.len)) ++delivered;
       });
-      const auto release = [&](uint16_t nssn) {
-        const iwx_frame_release normal{3, 0, htole16(nssn)};
-        const iwx_bar_frame_release from_bar{0, htole32((3u << 24) | nssn)};
-        const size_t size = bar ? sizeof(from_bar) : sizeof(normal);
-        std::vector<uint8_t> bytes(sizeof(iwx_rx_packet) + size);
-        auto *pkt = reinterpret_cast<iwx_rx_packet *>(bytes.data());
-        pkt->hdr.qid = 0x80;
-        pkt->hdr.cmd = bar ? IWX_BAR_FRAME_RELEASE : IWX_FRAME_RELEASE;
-        if (bar) std::memcpy(pkt->data, &from_bar, size);
-        else std::memcpy(pkt->data, &normal, size);
-        dev->handle_packet(bytes.data(), bytes.size());
-      };
+      const auto release = [&](uint16_t nssn) { send_release(*dev, bar, nssn); };
       const auto bytes = legacy_mpdu(mpdu, (3u << 24) | (100u << 12) | 99u);
 
       auto &ro = dev->_reorder;

@@ -1018,11 +1018,9 @@ void IwxDevice::sta_commit_rx_ba(unsigned tid, unsigned baid, uint16_t ssn, uint
                                  bool had_old, uint8_t old_baid) {
   // Only a successful ADD supersedes a session whose REMOVE failed.
   if (had_old) close_rx_reorder(old_baid);
+  open_rx_reorder(baid, ssn, window);
   _sta_ba_tids |= static_cast<uint8_t>(1u << tid);
   _sta_baid[tid] = static_cast<uint8_t>(baid);
-  // The allocated BAID may also have pending RX from a different session.
-  retire_deferred_rx_baid(baid);
-  _reorder.open(baid, ssn, window);
 }
 
 bool IwxDevice::sta_he_capable() const {
