@@ -100,8 +100,10 @@ void test_sta_yield_dual_counters() {
   legacy.refused(100001);
   assert(!legacy.pauses && legacy.tick(200001, 8, true) == Action::Pause);
   legacy.resumed(250001);
-  assert(legacy.paused_us == 50000 && legacy.tick(350001, 8, true) == Action::Pause);
-  legacy.resumed(350001);
+  assert(legacy.paused_us == 50000 && legacy.tick(350001, 8, true) == Action::None);
+  assert(legacy.tick(350002, 16, true) == Action::Pause);
+  assert(legacy.tick(400000, 0, true) == Action::Resume && legacy.why == sta_yield::Why::Idle);
+  assert(legacy.paused_us == 450000);
   assert(legacy.tick(10, 8, true) == Action::None && !legacy.since);
   assert(legacy.tick(20, 16, true) == Action::Pause);
 }
@@ -175,10 +177,15 @@ void test_reorder_first_old_sn() {
   f.len = sizeof(bytes);
   unsigned delivered = 0;
   RxReorder r([&](const RxFrame &) { ++delivered; });
-  r.open(3, 102, 64, RxReorder::kAwdlTimeoutUs, true);
+  // FRAME_RELEASE can precede the first MPDU. Only a restored head is trusted.
+  r.open(3, 100, 64, RxReorder::kAwdlTimeoutUs, true);
+  r.release(3, 102);
+  uint16_t head, window;
+  assert(r.session_state(3, head, window) && head == 102);
   assert(r.frame(f, old, false, true, 1));
   assert(r.stats().dropped_old == 1 && delivered == 0);
-  r.open(3, 102, 64);
+  r.open(3, 100, 64);
+  r.release(3, 102);
   assert(r.frame(f, old, false, true, 2));
   assert(r.stats().dropped_old == 1 && delivered == 1);
 

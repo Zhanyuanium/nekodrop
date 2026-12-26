@@ -1417,7 +1417,7 @@ int main(int argc, char **argv) {
         const auto *peer = i == 6 ? b : a;
         const uint64_t now = 1000 + i * 50000;
         const auto weight = bulk_frame_weight(true, 1480);
-        starter.note(peer, now, false, yield_start_weight(true, true, false, 1480));
+        starter.note(peer, now, false, bulk_frame_weight(true, 1480));
         rx.note(peer, now, kBulkBurstFrames, weight);
         tracker.note(peer, now, true, false, weight);
         const auto *owner = select_active_xfer_peer(true, true, b, true, now, 0, tracker, now);
@@ -1438,7 +1438,7 @@ int main(int argc, char **argv) {
         uint64_t now = 100000;
         auto note = [&](bool tx) {
           now += 500;
-          starter.note(peer, now, tx, yield_start_weight(true, true, tx, 1480));
+          starter.note(peer, now, tx, bulk_frame_weight(true, 1480));
           tracker.note(peer, now, true, tx, bulk_frame_weight(true, 1480));
         };
         for (unsigned i = 0; i < 8; ++i) note(true);
@@ -1464,7 +1464,7 @@ int main(int argc, char **argv) {
       auto note = [&](uint64_t elapsed_us, size_t len, bool expected) {
         const uint64_t now = 100000 + elapsed_us;  // Timestamp zero means unset.
         const unsigned weight = bulk_frame_weight(true, len);
-        starter.note(peer, now, false, yield_start_weight(true, true, false, len));
+        starter.note(peer, now, false, bulk_frame_weight(true, len));
         rx.note(peer, now, kBulkBurstFrames, weight);
         tracker.note(peer, now, true, false, weight);
         const auto *active = tracker.active(now);
@@ -1823,7 +1823,29 @@ int main(int argc, char **argv) {
         exiting.addba_submitted = true;
         be201_stop(exiting, false, "BE201 unanswered ADDBA skips DELBA even after submission");
         exiting.answered = true;
-        be201_stop(exiting, true, "BE201 agg_enable failure after acceptance sends DELBA");
+        {
+          struct Firmware {
+            bool accept;
+            bool agg_enable(bool enable) { return enable && accept; }
+          } fw{false};
+          auto session = exiting;
+          std::deque<Entry> q;
+          uint16_t serial = 0;
+          if (!enable_tx_aggregation(session, fw, false)) {
+            CHECK(end_tx_agreement(q, session, other, serial, 100, true), "stop queues DELBA");
+            reset_tx_negotiation(session);
+          }
+          bool initiator = false;
+          uint8_t tid = 1;
+          CHECK(q.size() == 1 && q.front().ends_ba &&
+                awdl::parse_delba(q.front().frame.data(), q.front().frame.size(), peer, &initiator, &tid) &&
+                initiator && tid == 0 && session.step == Session::Off && !session.answered && !session.refused,
+                "BE201 firmware rejection after ADDBA acceptance sends originator DELBA then resets");
+          fw.accept = true;
+          session = exiting;
+          CHECK(enable_tx_aggregation(session, fw, false) && !session.answered,
+                "successful firmware enable consumes ADDBA acceptance");
+        }
         exiting.refused = true;
         be201_stop(exiting, false, "explicit ADDBA refusal skips DELBA");
 
@@ -2305,9 +2327,16 @@ int main(int argc, char **argv) {
       slots.release(tx);
       slots.release(tx);
       CHECK(tx.slot == -1 && !slots.inflight(), "double release cannot consume another slot credit");
-      CHECK(!slots.submit(counted, -1, &tx, missing, gave_up) &&
-            !slots.submit(counted, 256, &tx, missing, gave_up) && tx.slot == -1 && !slots.inflight(),
-            "out-of-range slots cannot acquire ownership");
+      for (int invalid : {-1, 256}) {
+        auto &owner = uq.emplace_back().tx;
+        const auto before = missing;
+        CHECK(slots.submit(counted, invalid, &owner, missing, gave_up) && owner.abandon &&
+              owner.slot == -1 && !slots.inflight() && missing == before + 1 && gave_up == missing,
+              "untrackable unicast is abandoned after submission");
+        CHECK(!slots.submit(counted, invalid, nullptr, missing, gave_up) && missing == before + 1 &&
+              gave_up == missing && !slots.inflight() && be201::retire_finished(uq) == 1,
+              "invalid multicast slot consumes no credit and only the abandoned unicast retires");
+      }
     }
     {
       struct Mcast { uint64_t queued_us; };
@@ -2757,8 +2786,8 @@ int main(int argc, char **argv) {
       using sta_yield::Action;
       y.tick(100000, 0, 0, true);
       for (unsigned i = 0; i < 6; ++i) {
-        starter.note(a, 100001 + i, false, yield_start_weight(true, true, false, 1500));
-        starter.note(b, 100001 + i, true, yield_start_weight(true, true, true, 1500));
+        starter.note(a, 100001 + i, false, bulk_frame_weight(true, 1500));
+        starter.note(b, 100001 + i, true, bulk_frame_weight(true, 1500));
       }
       CHECK(!starter.count() && y.tick(125000, starter.count(), 12, true) == Action::None,
             "two half bursts cannot pool PM start weight");
@@ -2894,15 +2923,15 @@ int main(int argc, char **argv) {
             be201::bulk_frame_weight(false, 299) == 0 &&
             be201::bulk_frame_weight(false, 300) == 1 &&
             be201::bulk_burst_threshold(false) == 8, "bulk thresholds isolate BE201 TX aggregation");
-      CHECK(be201::yield_start_weight(true, true, false, 400) == 0 &&
+      CHECK(be201::bulk_frame_weight(true, 400) == 0 &&
             be201::yield_keepalive_weight(true, true, false, 400) == 1 &&
-            be201::yield_start_weight(true, true, true, 1350) == 2 &&
+            be201::bulk_frame_weight(true, 1350) == 2 &&
             be201::yield_keepalive_weight(true, true, true, 1350) == 1 &&
             be201::yield_keepalive_weight(true, true, true, 299) == 0,
             "BE201 counts keepalives independently of weighted start traffic");
-      CHECK(be201::yield_start_weight(false, true, true, 60) == 4 &&
+      CHECK(be201::yield_keepalive_weight(false, true, true, 60) == 4 &&
             be201::yield_keepalive_weight(false, true, false, 60) == 1 &&
-            be201::yield_start_weight(false, false, true, 60) == 1 &&
+            be201::yield_keepalive_weight(false, false, true, 60) == 1 &&
             sta_yield::Controller{}.busy_frames == 8, "other cards retain original PM weights and threshold");
       sta_yield::Controller y;
       y.busy_frames = be201::kYieldStartFrames;
@@ -2910,7 +2939,7 @@ int main(int argc, char **argv) {
       y.fresh_start_after_resume = true;
       uint64_t start = 0, keep = 0, t = 100000;
       const auto note = [&](bool tx, size_t len) {
-        start += be201::yield_start_weight(true, true, tx, len);
+        start += be201::bulk_frame_weight(true, len);
         keep += be201::yield_keepalive_weight(true, true, tx, len);
       };
       const auto tick = [&] {
@@ -4433,6 +4462,27 @@ void IwxRxTest::send_release(IwxDevice &dev, bool bar, uint16_t nssn) {
 }
 
 void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
+  {
+    bool attempted = false;
+    auto dev = std::make_unique<IwxDevice>([&](const std::string &line) {
+      if (line.find("session refused on station") != std::string::npos) attempted = true;
+    });
+    dev->_mac_added = dev->_open = true;
+    dev->_nic_locks = 1;
+    dev->_cmd_slots.resize(2);
+    dev->_cmdq.count = 2;
+    dev->_cmdq.queued = 1; // Both REMOVE and ADD fail with ENOSPC.
+    auto &p = dev->_legacy_peers[0];
+    p.used = true;
+    p.addr[0] = 2;
+    p.valid = p.token[0] = 1;
+    p.baid[0] = 3;
+    dev->open_rx_reorder(3, 109, 64, RxReorder::kAwdlTimeoutUs);
+    CHECK(!dev->add_rx_ba(p.addr, 0, 120, 32, 2) && attempted && !p.valid &&
+          p.baid[0] == 0xff && !dev->_reorder.is_open(3) && dev->_nic_locks == 1,
+          "legacy REMOVE failure clears local state and still attempts ADD");
+    dev->_open = false;
+  }
   enum class Remove { Be201Rejected, FirmwareDown, QueueFull, BzRejected };
   for (auto outcome : {Remove::Be201Rejected, Remove::FirmwareDown, Remove::QueueFull, Remove::BzRejected}) {
     bool add_attempted = false;
@@ -4459,6 +4509,14 @@ void IwxRxTest::awdl_replacement(const std::vector<uint8_t> &mpdu) {
     dev->open_rx_reorder(3, 109, 64, RxReorder::kAwdlTimeoutUs);
     uint16_t head = 0, window = 0;
     dev->_last_cmd_rx_seq = 7;
+    if (outcome == Remove::QueueFull) {
+      CHECK(dev->add_rx_ba(p.addr, 0, 120, 32, 1) && p.ssn[0] == 99 && p.window[0] == 64,
+            "other Bz cards keep a same-token agreement despite changed SSN and window");
+      dev->_be201_txagg = true;
+      CHECK(!dev->add_rx_ba(p.addr, 0, 120, 32, 1),
+            "BE201 attempts replacement even if the token is reused");
+      dev->_be201_txagg = false;
+    }
     if (outcome == Remove::Be201Rejected || outcome == Remove::BzRejected) {
       auto &slot = dev->_cmd_slots.front();
       slot.pending = slot.want_resp = true;
@@ -4734,6 +4792,49 @@ void IwxRxTest::close_reorder(const std::vector<uint8_t> &mpdu) {
 
 void IwxRxTest::releases(const std::vector<uint8_t> &mpdu) {
   for (bool bar : {false, true}) {
+    {
+      unsigned data_logs = 0, release_logs = 0;
+      auto dev = std::make_unique<IwxDevice>([&](const std::string &line) {
+        if (line.find("deferred RX overflow: dropping data") != std::string::npos) ++data_logs;
+        if (line.find("deferred RX overflow: dropping FRAME_RELEASE") != std::string::npos) ++release_logs;
+      });
+      constexpr auto data = IwxDevice::kMaxDeferredRxData;
+      constexpr auto total = IwxDevice::kMaxDeferredRxTotal;
+      const auto filler = legacy_mpdu(mpdu, 0x7f000000u);
+      const auto held = legacy_mpdu(mpdu, (3u << 24) | (100u << 12) | 99u);
+      auto &ro = dev->_reorder;
+      ro.open(3, 99, 64);
+      unsigned delivered = 0;
+      dev->set_rx_handler([&](const RxFrame &) { ++delivered; });
+      dev->_cmd_depth = 1;
+      for (size_t i = 1; i < data; ++i) dev->handle_mpdu(filler.data(), filler.size(), false);
+      dev->handle_mpdu(held.data(), held.size(), false);
+      dev->handle_mpdu(filler.data(), filler.size(), false);
+      RxFrame ready{};
+      ready.data = mpdu.data();
+      ready.len = mpdu.size();
+      dev->emit_rx(ready);
+      const auto &q = dev->_deferred_rx;
+      CHECK(q.size() == 1024 && dev->_deferred_rx_data_drops == 2 && data_logs == 1,
+            "raw and delivered data share the bounded budget and log only the first drop");
+      send_release(*dev, bar, 101);
+      CHECK(q.size() == data + 1 && q[data - 1].raw && q.back().release &&
+            q.back().release_nssn == 101 && q.back().seq == q[data - 1].seq + 1 &&
+            !dev->_deferred_rx_release_drops && !delivered,
+            "release after 1024 MPDUs retains its FIFO position in reserved space");
+      constexpr auto reserve = total - data;
+      for (size_t i = 1; i < reserve + 2; ++i) send_release(*dev, bar, uint16_t(101 + i));
+      CHECK(q.size() == total && q.back().release_nssn == 100 + reserve &&
+            dev->_deferred_rx_release_drops == 2 && release_logs == 1,
+            "release overflow preserves the FIFO, counts both drops and logs once");
+      dev->_cmd_depth = 0;
+      dev->deliver_deferred();
+      uint16_t head = 0, window = 0;
+      CHECK(q.empty() && delivered == data && !ro.stats().dropped_old &&
+            ro.stats().notifications == reserve && ro.session_state(3, head, window) &&
+            head == 100 + reserve,
+            "full FIFO releases held SN 100 and applies every admitted notification in order");
+    }
     for (bool release_first : {false, true}) {
       auto dev = std::make_unique<IwxDevice>([](const std::string &) {});
       unsigned delivered = 0, empty = 0;

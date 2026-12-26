@@ -574,7 +574,7 @@ int main(int argc, char **argv) {
     uint32_t rx_data_to_us = 0;
     /* AWDL unicast data frames both ways, and the station's pause during
      * AWDL transfers (sta_yield.h). */
-    uint64_t awdl_start_data = 0, awdl_keepalive_data = 0, yield_tick_us = 0;
+    uint64_t awdl_keepalive_data = 0, yield_tick_us = 0;
     sta_yield::Controller yield;
     /* Whether the access point itself is carrying traffic (sta_yield.h), which
      * on the BE211 decides how much of the air AWDL may take. */
@@ -736,6 +736,7 @@ int main(int argc, char **argv) {
       be200_shared = dev.card().be200_shared_tx && sta && opt.sta_yield && !opt.sta_yield_hold;
     }
     const bool be201_interactive = be201_card && !opt.sta_yield_hold;
+    if (sta) sta->set_track_rx_small_data(be201_interactive);
     yield.fresh_start_after_resume = be201_card;
     if (be201_card) yield.busy_frames = be201::kYieldStartFrames;
     /* Ma keeps Block Ack: declined, the iPhone sent no data frame at all
@@ -965,12 +966,8 @@ int main(int argc, char **argv) {
         if ((f.data[0] & 0x0c) == 0x08) {
           rx_data_to_us++;
           const uint64_t t_rx = now_us();
-          if (be201_card) {
-            if (f.len >= 16)
-              be201_yield_starter.note(f.data + 10, t_rx, false, be201::yield_start_weight(true, pm_yield, false, f.len));
-          } else {
-            awdl_start_data += be201::yield_start_weight(false, pm_yield, false, f.len);
-          }
+          if (be201_card && f.len >= 16)
+            be201_yield_starter.note(f.data + 10, t_rx, false, be201::bulk_frame_weight(true, f.len));
           awdl_keepalive_data += be201::yield_keepalive_weight(be201_card, pm_yield, false, f.len);
 
           plan.last_data_us = t_rx;
@@ -1258,6 +1255,16 @@ int main(int argc, char **argv) {
       for (auto &f : uq) {
         auto &tx = f.tx;
         if (tx.slot >= 0 || tx.finished()) continue;
+        const auto held = [&] {
+          if (!tx.ready(now)) return true;
+          if (!bz_card || !f.data || f.frame.size() < 10 || (f.frame[4] & 1)) return false;
+          /* Wait for the peer's listening window, but never forever. */
+          if (!f.queued_us) f.queued_us = now;
+          const uint64_t age = peer_age(f.frame.data() + 4, now);
+          return age != UINT64_MAX && age > kPeerWindowUS && now - f.queued_us < kPeerHoldUS;
+        };
+        if (!be201_tx && held()) continue;
+        // On BE201, expire first so a retry in backoff cannot block newer same-peer frames.
         const bool bystander = is_bystander_data(f, now);
         if (tx.expired(now) || (bystander && tx.attempts >= 2)) {
           if (f.data && !opt.fixed_rate && !bystander) ladder.note_give_up();
@@ -1272,15 +1279,8 @@ int main(int argc, char **argv) {
           continue;
         }
         if (be201_tx && blocked.blocked(f)) continue;
-        bool held = !tx.ready(now);
-        if (!held && bz_card && f.data && f.frame.size() >= 10 && !(f.frame[4] & 1)) {
-          /* Wait for the peer's listening window, but never forever. */
-          if (!f.queued_us) f.queued_us = now;
-          const uint64_t age = peer_age(f.frame.data() + 4, now);
-          held = age != UINT64_MAX && age > kPeerWindowUS && now - f.queued_us < kPeerHoldUS;
-        }
         // Drain in order: hardware queue 4, same-peer singles, then agg.wait.
-        if (held ||
+        if ((be201_tx && held()) ||
             be201::uq_blocked_by_agg(be201_tx, agg.on, agg_queued(), agg.peer, f.data,
                                      f.frame.data(), f.frame.size()) ||
             (gate_closed && f.data && f.frame.size() >= 10 &&
@@ -1506,9 +1506,6 @@ int main(int argc, char **argv) {
      * other cards and backends have it from the start. */
     bool listener_ready = true;
     unsigned listener_epoch = 0;
-    const auto yield_start_count = [&] {
-      return be201_card ? be201_yield_starter.count() : awdl_start_data;
-    };
     const auto reset_awdl_transfer_state = [&] {
       const uint64_t t_reset = now_us();
       be201_yield_starter.reset_window(t_reset);
@@ -1533,7 +1530,7 @@ int main(int argc, char **argv) {
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
         if (be201_tx) dev.set_sta_visiting(false);
       }
-      yield.reset_history(t_reset, yield_start_count(), awdl_keepalive_data);
+      if (be201_card) yield.reset_history(t_reset, be201_yield_starter.count(), awdl_keepalive_data);
     };
     const auto update_listener = [&] {
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
@@ -1612,9 +1609,7 @@ int main(int argc, char **argv) {
           const bool data = (frame[0] & 0x0c) == 0x08;
           if (data && unicast) {
             if (be201_card)
-              be201_yield_starter.note(frame + 4, now_us(), true, be201::yield_start_weight(true, pm_yield, true, len));
-            else
-              awdl_start_data += be201::yield_start_weight(false, pm_yield, true, len);
+              be201_yield_starter.note(frame + 4, now_us(), true, be201::bulk_frame_weight(true, len));
             awdl_keepalive_data += be201::yield_keepalive_weight(be201_card, pm_yield, true, len);
           }
           if (opt.coex_plan) {
@@ -2032,9 +2027,7 @@ int main(int argc, char **argv) {
           const bool probe = be201_tx && be201::probe_direct(agg.asks,
               t - agg.last_ask_us >= awdl::kBaTxAskIntervalUS, agg.answered, agg.refused);
           if ((agg.answered && !agg.refused) || probe) {
-            agg.direct = probe;
-            if (dev.agg_enable(true)) {
-              agg.answered = false;
+            if (be201::enable_tx_aggregation(agg, dev, probe)) {
               const auto &a = dev.agg_stats();
               be201::cancel_tx_addba(uq);
               if (be201_tx) {
@@ -2053,6 +2046,7 @@ int main(int argc, char **argv) {
                                   " asks, probing direct TID=0 QoS TX");
               else log_line("aggregate: the peer agreed (window " + std::to_string(agg.peer_window) + "); sending A-MPDUs");
             } else {
+              // stop() needs agg.answered to queue DELBA before reset_tx_negotiation clears it.
               agg.setup_failures++;
               cooldown(agg.peer, t + 10000000);
               stop("the firmware refused aggregation");
@@ -2346,7 +2340,9 @@ int main(int argc, char **argv) {
           } else if (!hold_for_ba) {
             yield_ba_hold_logged = false;
           }
-          sta_yield::Action a = yield.tick(t, yield_start_count(), awdl_keepalive_data, eligible && !defer);
+          auto a = be201_card
+              ? yield.tick(t, be201_yield_starter.count(), awdl_keepalive_data, eligible && !defer)
+              : yield.tick(t, awdl_keepalive_data, eligible);
           if constexpr (std::is_same_v<Dev, IwxDevice>) {
             if (be201_tx) dev.set_sta_visiting(ap_busy && yield.visiting(t));
           }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Host-side Block Ack receive reordering, after Linux iwlwifi's
  * iwl_mvm_reorder()/iwl_mvm_release_frames(): the firmware acknowledges an

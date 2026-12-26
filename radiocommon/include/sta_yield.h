@@ -135,13 +135,18 @@ public:
     if (!_hist.empty() && (now < _hist.back().t || start_frames < _hist.back().start ||
                            keepalive_frames < _hist.back().keep)) {
       reset_history(now, start_frames, keepalive_frames);
-      if (!paused) since = 0;
+      if (!fresh_start_after_resume || !paused) since = 0;
     } else {
       _hist.push_back({now, start_frames, keepalive_frames});
     }
     _last_start = start_frames;
-    const auto history = (std::max)(idle_us, kBusyWindowUS);
-    while (_hist.size() > 1 && now - _hist.front().t > history) _hist.pop_front();
+    if (fresh_start_after_resume) {
+      const auto history = (std::max)(idle_us, kBusyWindowUS);
+      while (_hist.size() > 1 && now - _hist.front().t > history) _hist.pop_front();
+    } else {
+      // Preserve the original sample boundary even for short idle windows.
+      while (_hist.size() > 2 && now - _hist[1].t >= idle_us) _hist.pop_front();
+    }
     why = Why::None;
     if (!eligible) {
       if (!paused) return Action::None;
@@ -212,7 +217,7 @@ private:
     _has_start_floor = true;
   }
   Action toggle(uint64_t now, bool pause) {
-    if (paused && !pause && now >= since) paused_us += now - since;
+    if (paused && !pause && (!fresh_start_after_resume || now >= since)) paused_us += now - since;
     if (pause) pauses++;
     else mark_start_floor(now);
     paused = pause;

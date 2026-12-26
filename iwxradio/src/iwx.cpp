@@ -1451,6 +1451,7 @@ bool IwxDevice::stop() {
   for (auto &p : _bz_peers) p = BzPeer{};
   _reorder.clear();
   _deferred_rx.clear();
+  _deferred_rx_data_drops = _deferred_rx_release_drops = 0;
   _deferred_rx_seq = 0;
   _last_cmd_rx_seq = UINT64_MAX;
   _delivering_deferred = false;
@@ -2407,8 +2408,10 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
       _log(b);
     }
     int err = 0;
-    /* A new token, SSN, or window is a new session with its own reorder state. */
-    if (open && !be201::rx_ba_params_match(p.token[tid], p.ssn[tid], p.window[tid], token, ssn, window)) {
+    // Only BE201 also checks for changed parameters under a reused token.
+    if (open && (_be201_txagg
+                     ? !be201::rx_ba_params_match(p.token[tid], p.ssn[tid], p.window[tid], token, ssn, window)
+                     : p.token[tid] != token)) {
       const int old_rm = bz_baid_remove(p.baid[tid], tid, sta);
       if (old_rm) {
         _log("Block Ack: old BAID " + std::to_string(p.baid[tid]) + " remove refused (" +
@@ -2477,12 +2480,10 @@ bool IwxDevice::add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uin
     cmd.remove_immediate_ba_tid = static_cast<uint8_t>(tid);
     cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
     status = IWX_ADD_STA_SUCCESS;
-    err = send_cmd_status(IWX_ADD_STA, &cmd, sizeof(cmd), &status);
-    if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
-      nic_unlock();
-      return false;
-    }
-    const uint64_t rm_seq = _last_cmd_rx_seq;
+    // Legacy REMOVE is best effort. Without a reply, flush at the current
+    // queue tail instead of using an unrelated command's response boundary.
+    const int rm_err = send_cmd_status(IWX_ADD_STA, &cmd, sizeof(cmd), &status);
+    const uint64_t rm_seq = rm_err ? _deferred_rx_seq : _last_cmd_rx_seq;
     close_rx_reorder(p.baid[tid], nullptr, nullptr, UINT64_MAX, rm_seq);
     p.baid[tid] = 0xff;
     be201::close_rx_ba_tid(p, tid);
@@ -4457,9 +4458,19 @@ void IwxDevice::reorder_batch(Operation op) {
   if (!_cmd_depth && !_rx_batch_depth && !_delivering_deferred) deliver_deferred();
 }
 
+bool IwxDevice::can_defer_rx(bool release) {
+  const auto limit = release ? kMaxDeferredRxTotal : kMaxDeferredRxData;
+  if (_deferred_rx.size() < limit) return true;
+  auto &drops = release ? _deferred_rx_release_drops : _deferred_rx_data_drops;
+  if (++drops == 1)
+    _log(std::string("deferred RX overflow: dropping ") + (release ? "FRAME_RELEASE" : "data") +
+         " at queue depth " + std::to_string(_deferred_rx.size()));
+  return false;
+}
+
 void IwxDevice::handle_frame_release(uint8_t baid, uint16_t nssn) {
   if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, false, !_deferred_rx.empty())) {
-    if (_deferred_rx.size() < 1024)
+    if (can_defer_rx(true))
       _deferred_rx.push_back({.release = true, .release_baid = baid, .release_nssn = nssn,
                               .seq = ++_deferred_rx_seq});
     return;
@@ -4831,7 +4842,7 @@ void IwxDevice::handle_mpdu(const uint8_t *payload, size_t len, bool rada) {
   }
   // A new hardware MPDU always follows pending frames, even in a nested poll.
   if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, false, !_deferred_rx.empty())) {
-    if (_deferred_rx.size() < 1024)
+    if (can_defer_rx(false))
       _deferred_rx.push_back({.frame = std::vector<uint8_t>(frame, frame + mpdu_len), .meta = f,
                               .raw = true, .reorder_data = reorder_data, .amsdu = amsdu,
                               .last_subframe = last, .seq = ++_deferred_rx_seq});
@@ -4855,7 +4866,7 @@ void IwxDevice::emit_rx(const RxFrame &f) {
     return;
   }
   if (be201::should_defer_rx(_cmd_depth + _rx_batch_depth, _delivering_deferred, !_deferred_rx.empty())) {
-    if (_deferred_rx.size() < 1024)
+    if (can_defer_rx(false))
       _deferred_rx.push_back({.frame = std::vector<uint8_t>(f.data, f.data + f.len), .meta = f,
                               .seq = ++_deferred_rx_seq});
     return;

@@ -1112,7 +1112,7 @@ void WifiStation::deliver(const uint8_t *da, const uint8_t *sa, const uint8_t *b
     _rx_bytes += 14 + len;
     if (!(da[0] & 1)) {
       _rx_unicast_bytes += 14 + len;
-      if (sta_input::small_ip_data(da, ethertype, body, len)) ++_rx_small_data_frames;
+      if (_track_rx_small_data && sta_input::small_ip_data(da, ethertype, body, len)) ++_rx_small_data_frames;
     }
   } else if (_rx.tap_failed++ < 5) {
     _log("station: writing to the TAP adapter failed");

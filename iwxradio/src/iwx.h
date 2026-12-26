@@ -526,7 +526,13 @@ private:
     uint16_t release_nssn = 0;
     uint64_t seq = 0;
   };
+  // Admission limits for new events. Reorder batches move already accepted
+  // frames back into this FIFO without charging them a second time.
+  static constexpr size_t kMaxDeferredRxData = 1024;
+  static constexpr size_t kMaxDeferredRxTotal = kMaxDeferredRxData + 256;
   std::deque<DeferredRx> _deferred_rx;
+  uint64_t _deferred_rx_data_drops = 0, _deferred_rx_release_drops = 0;
+  bool can_defer_rx(bool release);
   uint64_t _deferred_rx_seq = 0;
   uint64_t _last_cmd_rx_seq = UINT64_MAX;
   std::vector<DeferredRx> *_flush_sink = nullptr;

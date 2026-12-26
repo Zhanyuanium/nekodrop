@@ -236,7 +236,14 @@ public:
 
   template<class Queue>
   bool submit(Queue &uq, int slot, awdl::UnicastRetry *owner, uint64_t &missing_status, uint64_t &gave_up) {
-    if (slot < 0 || slot >= 256) return false;
+    if (slot < 0 || slot >= 256) {
+      if (!owner) return false;
+      // Already submitted. Retrying without a trackable status risks a duplicate.
+      owner->abandon = true;
+      ++missing_status;
+      ++gave_up;
+      return true;
+    }
     // SSN reclamation can recycle a slot before the missing-status timeout.
     const bool reused = occupied[slot];
     if (reused) {
@@ -512,6 +519,16 @@ AskTimeout ask_timeout(const Agg &agg, uint64_t now) {
   return agg.addba_submitted ? AskTimeout::Cooldown : AskTimeout::Cancel;
 }
 
+template<class Agg, class Device>
+bool enable_tx_aggregation(Agg &agg, Device &dev, bool probe) {
+  agg.direct = probe;
+  if (dev.agg_enable(true)) {
+    agg.answered = false;
+    return true;
+  }
+  return false;
+}
+
 template<class Queue, class Agg>
 bool end_tx_agreement(Queue &uq, const Agg &agg, const uint8_t *own, uint16_t &seq,
                       uint64_t now, bool be201_tx) {
@@ -647,10 +664,6 @@ constexpr unsigned bulk_frame_weight(bool be201_tx, size_t len) {
 }
 constexpr unsigned bulk_burst_threshold(bool be201_tx) {
   return be201_tx ? kBulkBurstFrames : 8u;
-}
-constexpr unsigned yield_start_weight(bool be201_card, bool pm_yield, bool tx, size_t len) {
-  if (be201_card) return bulk_frame_weight(true, len);
-  return tx && pm_yield ? 4u : 1u;
 }
 constexpr uint64_t yield_keepalive_weight(bool be201_card, bool pm_yield, bool tx, size_t len) {
   if (be201_card) return len >= kYieldMinFrameBytes ? 1u : 0u;
